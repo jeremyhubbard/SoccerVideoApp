@@ -19,8 +19,16 @@ uv sync
 
 The second one is large (PyTorch). Without it the app still copies videos.
 
-The player metrics also need two model files that aren't in Git, in `processing/metrics`:
-`yolo11s.pt` and `reid_model/osnet_ain_x1_0_msmt17.pth`.
+The player metrics also need two model files that aren't in Git. Download them and save them in
+`processing/metrics` under these names:
+
+| Save as | Download | SHA-256 |
+|---|---|---|
+| `yolo11s.pt` | [Ultralytics](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s.pt) | `85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5` |
+| `reid_model/osnet_ain_x1_0_msmt17.pth` | [Torchreid](https://huggingface.co/kaiyangzhou/osnet/resolve/main/osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth) (has a longer name there) | `8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f` |
+
+To check a download on Windows, run `Get-FileHash` and the file's name in PowerShell. It has to show the same SHA-256;
+capital letters don't matter.
 
 ## Connect the camera
 
