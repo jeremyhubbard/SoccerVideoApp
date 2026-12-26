@@ -24,6 +24,7 @@ class Settings:
     storage: str = ""  # the folder with one folder per game
     pi_address: str = "raspberrypi.local"
     pi_user: str = "pi"
+    pi_works: bool = False  # the camera has answered with this address and user name
     calibration: str = ""  # the last one used, as a file name in the calibrations folder
     steps: list = dataclasses.field(default_factory=lambda: ["stitch", "metrics"])
     metrics: list = dataclasses.field(default_factory=lambda: ["distance", "speed", "minutes"])

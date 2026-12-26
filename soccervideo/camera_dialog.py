@@ -23,7 +23,8 @@ class CameraDialog(QDialog):
         self.setWindowTitle("Camera")
         self.job: Job | None = None
         self.can_stop = True  # what the job is doing may be broken off
-        self.used = False  # the camera answered at this address
+        self.worked: tuple | None = None  # the address and user name the camera last answered with
+        self.tried: tuple | None = None  # the last ones used in a terminal: only the user sees if that worked
         self.address = QComboBox(editable=True)
         self.address.setCurrentText(address)
         self.user = QLineEdit(user)
@@ -85,7 +86,10 @@ class CameraDialog(QDialog):
         self.resize(560, self.sizeHint().height())
 
     def camera(self) -> pi.Pi:
-        return pi.Pi(self.chosen_address(), self.user.text().strip())
+        return pi.Pi(*self.login())
+
+    def login(self) -> tuple:
+        return self.chosen_address(), self.user.text().strip()
 
     def chosen_address(self) -> str:
         """What's typed, or the address behind an entry of the list."""
@@ -133,8 +137,9 @@ class CameraDialog(QDialog):
 
     def tell(self, text: str, command, then=None) -> None:
         """Send the camera a command. command(camera) returns what to say, or what to give to then()."""
+        login = self.login()
         try:
-            camera = self.camera()
+            camera = pi.Pi(*login)
         except pi.PiError as exc:
             self.said.setText(str(exc))
             return
@@ -144,7 +149,7 @@ class CameraDialog(QDialog):
             return " " if then else job.result
 
         def answered(result) -> None:
-            self.used = True
+            self.worked = login
             if then:
                 then(result)
 
@@ -227,6 +232,7 @@ class CameraDialog(QDialog):
         except (pi.PiError, OSError) as exc:
             self.said.setText(str(exc))
             return
+        self.tried = self.login()
         if opened:
             self.said.setText("Log in with the camera's password in the new window. Type exit to close it.")
         else:
@@ -258,6 +264,8 @@ class CameraDialog(QDialog):
                 box = QMessageBox(QMessageBox.Information, "Set up connection", "Run this once in a terminal:", parent=self)
                 box.setDetailedText(shlex.join(pi.setup_command(camera)))
                 box.exec()
+            self.tried = self.login()
+            self.said.setText('Once that worked, click "Check camera". The app then remembers this address and user name.')
         except pi.PiError as exc:
             QMessageBox.warning(self, "Set up connection", str(exc))
 

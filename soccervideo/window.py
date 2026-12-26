@@ -476,11 +476,19 @@ class Window(MeasureScreens, QMainWindow):
     def open_camera(self) -> None:
         dialog = CameraDialog(self.settings.pi_address, self.settings.pi_user, self)
         copy = dialog.exec() == QDialog.Accepted
-        if copy or dialog.used:
-            self.settings.pi_address, self.settings.pi_user = dialog.chosen_address(), dialog.user.text().strip()
-            self.remember()
+        if dialog.worked:
+            self.remember_login(dialog.worked, True)
+        elif dialog.tried:
+            self.remember_login(dialog.tried, False)
         if copy and (self.settings.storage or self.choose_storage()):
-            self.copy_from_camera()
+            self.copy_from_camera(dialog.login())
+
+    def remember_login(self, login: tuple, works: bool) -> None:
+        """One that may not work never replaces one that did."""
+        if works or not self.settings.pi_works:
+            self.settings.pi_address, self.settings.pi_user = login
+            self.settings.pi_works = works
+            self.remember()
 
     def record_here(self, minutes: int) -> None:
         """A test recording, straight from the camera to this computer. 0 minutes: until Stop."""
@@ -516,12 +524,13 @@ class Window(MeasureScreens, QMainWindow):
 
         self.begin(work, select)
 
-    def copy_from_camera(self) -> None:
+    def copy_from_camera(self, login: tuple) -> None:
         try:
-            camera = pi.Pi(self.settings.pi_address, self.settings.pi_user)
+            camera = pi.Pi(*login)
         except pi.PiError as exc:
             self.said.setText(str(exc))
             return
+        self.remember_login(login, False)
 
         def work(job: Job) -> str:
             job.say(-1, "Asking the camera to stop recording...")
@@ -533,7 +542,11 @@ class Window(MeasureScreens, QMainWindow):
                 raise
             return "Choose what to copy."
 
-        self.begin(work, lambda job: self.choose_recordings(camera, job.result))
+        def answered(job: Job) -> None:
+            self.remember_login(login, True)
+            self.choose_recordings(camera, job.result)
+
+        self.begin(work, answered)
 
     @staticmethod
     def _resume(camera: pi.Pi) -> None:

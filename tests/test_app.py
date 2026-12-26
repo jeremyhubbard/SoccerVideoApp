@@ -1331,7 +1331,7 @@ class WindowTest(Folder):
             self.assertFalse(dialog.stop_button.isEnabled())
             self.wait(dialog)
         self.assertIn("no USB drive", dialog.said.text())
-        self.assertFalse(dialog.used)
+        self.assertIsNone(dialog.worked)
         answer = threading.Event()
         with mock.patch.object(pi.Pi, "start_recording", lambda camera: answer.wait(10) and None):
             dialog.start_button.click()
@@ -1340,7 +1340,8 @@ class WindowTest(Folder):
             answer.set()
             self.wait(dialog)
         self.assertIn("is recording", dialog.said.text())
-        self.assertTrue(dialog.used and dialog.close_button.isEnabled())
+        self.assertEqual(dialog.worked, ("soccer.local", "pi"))
+        self.assertTrue(dialog.close_button.isEnabled())
         with mock.patch.object(pi.Pi, "stop_recording", return_value=None):
             dialog.stop_button.click()
             self.wait(dialog)
@@ -1612,19 +1613,83 @@ class WindowTest(Folder):
         (game.folder / "video.ts").unlink()  # Windows refuses this if the player still has it
         until(lambda: window.player is None)
 
-    def test_the_camera_window_remembers_an_address_that_worked(self):
-        for used, address in ((False, "raspberrypi.local"), (True, "soccer.local")):
+    def in_camera_window(self, window, act, result=CameraDialog.Rejected):
+        """Opens the camera window, does act(dialog), closes it, and returns the login that's remembered."""
+
+        def use(dialog):
+            act(dialog)
+            return result
+
+        with mock.patch.object(CameraDialog, "exec", use):
+            window.open_camera()
+        return window.settings.pi_address, window.settings.pi_user
+
+    @staticmethod
+    def enter(dialog, address, user):
+        dialog.address.setEditText(address)
+        dialog.user.setText(user)
+
+    def check_camera(self, dialog, works=True):
+        with mock.patch.object(pi.Pi, "info", **({"return_value": "Fine"} if works else {"side_effect": pi.PiError("No")})):
+            dialog.check_button.click()
+            self.wait(dialog)
+
+    def test_the_camera_window_remembers_a_login(self):
+        for opens, press in (("open_setup", lambda dialog: dialog.setup_button.click()), ("open_terminal", CameraDialog.open_terminal)):
             window = Window(Settings())
 
-            def use(dialog):
-                dialog.address.setEditText("soccer.local")
-                dialog.used = used
-                return CameraDialog.Rejected
+            def only_typed(dialog):
+                self.enter(dialog, "10.0.0.5", "someone")
 
-            with mock.patch.object(CameraDialog, "exec", use), mock.patch.object(window, "choose_storage") as choose:
-                window.open_camera()
+            def log_in(dialog):
+                self.enter(dialog, "10.0.0.5", "someone")
+                press(dialog)
+
+            def wrong_then_corrected(dialog):
+                self.enter(dialog, "10.0.0.6", "wrong")
+                press(dialog)
+                self.enter(dialog, "10.0.0.7", "right")
+                press(dialog)
+
+            def corrected_and_checked(dialog):
+                self.enter(dialog, "10.0.0.6", "wrong")
+                self.check_camera(dialog, works=False)
+                self.enter(dialog, "10.0.0.7", "right")
+                self.check_camera(dialog)
+
+            def changed_afterwards(dialog):
+                self.check_camera(dialog)
+                self.enter(dialog, "10.0.0.8", "accident")
+
+            def moved(dialog):
+                self.enter(dialog, "10.0.0.9", "right")
+                self.check_camera(dialog)
+
+            with mock.patch.object(pi, opens, return_value=True), mock.patch.object(window, "choose_storage") as choose:
+                self.assertEqual(self.in_camera_window(window, only_typed), ("raspberrypi.local", "pi"))
+                self.assertEqual(self.in_camera_window(window, log_in), ("10.0.0.5", "someone"))
+                self.assertEqual(self.in_camera_window(window, wrong_then_corrected), ("10.0.0.7", "right"))
+                self.assertFalse(window.settings.pi_works)
+                self.assertEqual(self.in_camera_window(window, corrected_and_checked), ("10.0.0.7", "right"))
+                self.assertTrue(window.settings.pi_works)
+                # From here on one is known to work: a login that may not doesn't replace it.
+                self.assertEqual(self.in_camera_window(window, log_in), ("10.0.0.7", "right"))
+                self.assertEqual(self.in_camera_window(window, changed_afterwards), ("10.0.0.7", "right"))
+                self.assertEqual(self.in_camera_window(window, moved), ("10.0.0.9", "right"))
             choose.assert_not_called()  # recording needs no folder on this computer
-            self.assertEqual(window.settings.pi_address, address)
+
+    def test_copying_uses_the_login_that_was_typed(self):
+        window = Window(Settings(storage=str(self.dir), pi_address="10.0.0.7", pi_user="right", pi_works=True))
+        asked = []
+        for works, remembered in ((False, ("10.0.0.7", "right")), (True, ("10.0.0.5", "someone"))):
+            answer = {"return_value": []} if works else {"side_effect": pi.PiError("No")}
+            with mock.patch.object(pi.Pi, "pause", lambda camera: asked.append(camera.target)), mock.patch.object(pi.Pi, "resume"), \
+                    mock.patch.object(pi.Pi, "recordings", **answer), mock.patch.object(window, "choose_recordings") as choose:
+                self.in_camera_window(window, lambda dialog: self.enter(dialog, "10.0.0.5", "someone"), CameraDialog.Accepted)
+                self.wait(window)
+            self.assertEqual(choose.called, works)
+            self.assertEqual((window.settings.pi_address, window.settings.pi_user), remembered)
+        self.assertEqual(asked, ["someone@10.0.0.5"] * 2)
 
     def test_closing_while_searching(self):
         dialog = CameraDialog("", "pi")
