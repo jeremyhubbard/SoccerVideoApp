@@ -1,0 +1,108 @@
+{
+ "lines": [
+  {
+   "name": "left goal line",
+   "color": "yellow",
+   "axis": "x",
+   "at": 0,
+   "from": -1,
+   "to": 31
+  },
+  {
+   "name": "left box",
+   "color": "blue",
+   "axis": "x",
+   "at": "box",
+   "from": "edge",
+   "to": 30
+  },
+  {
+   "name": "left box side",
+   "color": "blue",
+   "axis": "y",
+   "at": "edge",
+   "from": 0,
+   "to": "box"
+  },
+  {
+   "name": "near touchline left",
+   "color": "blue",
+   "axis": "y",
+   "at": 0,
+   "from": 0,
+   "to": "length",
+   "reach": 22
+  },
+  {
+   "name": "far touchline left",
+   "color": "white",
+   "axis": "y",
+   "at": "width",
+   "from": -1,
+   "to": "length"
+  },
+  {
+   "name": "far touchline right",
+   "color": "white",
+   "axis": "y",
+   "at": "width",
+   "from": 0,
+   "to": "length"
+  },
+  {
+   "name": "right goal line",
+   "color": "white",
+   "axis": "x",
+   "at": "length",
+   "from": -8,
+   "to": 30
+  },
+  {
+   "name": "right box",
+   "color": "blue",
+   "axis": "x",
+   "at": "length-box2",
+   "from": "edge",
+   "to": 30
+  },
+  {
+   "name": "right box side",
+   "color": "blue",
+   "axis": "y",
+   "at": "edge",
+   "from": "length-box2",
+   "to": "length"
+  },
+  {
+   "name": "near touchline right",
+   "color": "blue",
+   "axis": "y",
+   "at": 0,
+   "from": 0,
+   "to": "length",
+   "reach": 22
+  },
+  {
+   "name": "white cross line",
+   "color": "white",
+   "axis": "x",
+   "at": "middle",
+   "from": -8,
+   "to": 29,
+   "reach": 22
+  },
+  {
+   "name": "left circle",
+   "color": "white",
+   "axis": "circle",
+   "x": "circle1x",
+   "y": "circle1y",
+   "radius": "circle1r",
+   "degrees": [
+    -120,
+    120
+   ],
+   "reach": 12
+  }
+ ]
+}

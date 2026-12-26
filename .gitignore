@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+build/
+dist/
+# The camera's software, a Git project of its own. Remove this line when it becomes a submodule.
+/stereorec/
+# Model files: large, and downloaded separately.
+*.pt
+*.pth
+# Never put recordings or results in Git: they show children.
+*.ts
+*.mp4
+*.npz
+# The lens and the lines of a measured field, without any picture.
+!fields/*/map.npz
+names.txt
+final.txt
+game.txt
+*.png

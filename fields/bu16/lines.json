@@ -1,0 +1,215 @@
+{
+ "lines": [
+  {
+   "name": "near line, left",
+   "color": "yellow",
+   "axis": "y",
+   "at": 0,
+   "from": -2,
+   "to": "length + 2",
+   "reach": 9
+  },
+  {
+   "name": "near line, right",
+   "color": "yellow",
+   "axis": "y",
+   "at": 0,
+   "from": -2,
+   "to": "length + 2",
+   "reach": 9
+  },
+  {
+   "name": "middle blue 1",
+   "color": "blue",
+   "axis": "x",
+   "at": "mid1",
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "middle blue 2",
+   "color": "blue",
+   "axis": "x",
+   "at": "mid2",
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "left goal line",
+   "color": "white",
+   "axis": "x",
+   "at": 0,
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "left goal line far",
+   "color": "white",
+   "axis": "x",
+   "at": 0,
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "right goal line",
+   "color": "white",
+   "axis": "x",
+   "at": "length",
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "right goal line far",
+   "color": "white",
+   "axis": "x",
+   "at": "length",
+   "from": -1,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "left yellow box",
+   "color": "yellow",
+   "axis": "x",
+   "at": "ybox",
+   "from": 0,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "right yellow box",
+   "color": "yellow",
+   "axis": "x",
+   "at": "length - ybox",
+   "from": 0,
+   "to": 60,
+   "reach": 9
+  },
+  {
+   "name": "left yellow box near",
+   "color": "yellow",
+   "axis": "y",
+   "at": "ylow",
+   "from": -1,
+   "to": 20,
+   "reach": 9
+  },
+  {
+   "name": "right yellow box near",
+   "color": "yellow",
+   "axis": "y",
+   "at": "ylow",
+   "from": "length - 20",
+   "to": "length + 1",
+   "reach": 9
+  },
+  {
+   "name": "left yellow box far",
+   "color": "yellow",
+   "axis": "y",
+   "at": "yhigh",
+   "from": -1,
+   "to": 20,
+   "reach": 6
+  },
+  {
+   "name": "right yellow box far",
+   "color": "yellow",
+   "axis": "y",
+   "at": "yhigh",
+   "from": "length - 20",
+   "to": "length + 1",
+   "reach": 6
+  },
+  {
+   "name": "white box front, left",
+   "color": "white",
+   "axis": "y",
+   "at": "wfront",
+   "from": 5,
+   "to": "length - 5",
+   "reach": 7
+  },
+  {
+   "name": "white box front, right",
+   "color": "white",
+   "axis": "y",
+   "at": "wfront",
+   "from": 5,
+   "to": "length - 5",
+   "reach": 7
+  },
+  {
+   "name": "white box left",
+   "color": "white",
+   "axis": "x",
+   "at": "wleft",
+   "from": 20,
+   "to": 60,
+   "reach": 6
+  },
+  {
+   "name": "white box right",
+   "color": "white",
+   "axis": "x",
+   "at": "wright",
+   "from": 20,
+   "to": 60,
+   "reach": 6
+  },
+  {
+   "name": "left blue box",
+   "color": "blue",
+   "axis": "x",
+   "at": "bleft",
+   "from": 0,
+   "to": 12,
+   "reach": 9
+  },
+  {
+   "name": "right blue box",
+   "color": "blue",
+   "axis": "x",
+   "at": "bright",
+   "from": 0,
+   "to": 12,
+   "reach": 9
+  },
+  {
+   "name": "left blue box top",
+   "color": "blue",
+   "axis": "y",
+   "at": "btop",
+   "from": 0,
+   "to": "length",
+   "reach": 9
+  },
+  {
+   "name": "right blue box top",
+   "color": "blue",
+   "axis": "y",
+   "at": "btop",
+   "from": 0,
+   "to": "length",
+   "reach": 9
+  },
+  {
+   "name": "center circle",
+   "color": "white",
+   "axis": "circle",
+   "x": "cx",
+   "y": "cy",
+   "radius": "r",
+   "degrees": [
+    0,
+    180
+   ],
+   "reach": 22
+  }
+ ]
+}

@@ -1,0 +1,31 @@
+# The heavy part: its own environment, so the app itself stays small. The versions are the
+# ones the scripts were developed with.
+[project]
+name = "soccervideo-processing"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy==2.5.5",
+    "opencv-python==5.1.0.95",
+    "scipy==1.18.1",
+    "pillow==13.0.0",
+    "lap==0.5.14",
+    "torch==2.14.1",
+    "torchvision==0.29.1",
+    "ultralytics==8.4.254",
+]
+
+[tool.uv]
+package = false
+# Only for the platforms the app is meant for.
+environments = ["sys_platform == 'win32'", "sys_platform == 'linux'", "sys_platform == 'darwin'"]
+
+# NVIDIA cards. A Mac gets the normal version from PyPI; a Radeon needs AMD's version (later).
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130", marker = "sys_platform != 'darwin'" }]
+torchvision = [{ index = "pytorch-cu130", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
