@@ -102,8 +102,9 @@ python stereo_stitch.py process "D:\TestFolder\STEREOREC\<session>\video.ts" -c 
 
 Notes:
 
-- The full-size output is large (3500 to 4000 pixels wide). Add `--scale 0.5` for a half-size render that is faster and smaller.
-- Rendering runs well below real time, so expect a long run on a full game.
+- The full-size output is large (3500 to 4000 pixels wide). Add `--scale 0.5` for a half-size render that is smaller. It turns joining on the video card off.
+- With an NVIDIA card and PyTorch (`uv sync` in the `processing` folder), a full game takes less time than the game itself. Without them, rendering runs well below real time, so expect a long run.
+- `--crf` sets the quality. How the default was chosen, and what the other options do: [processing/README.md](../README.md).
 - Drop `--keep-audio` if the source has no audio.
 
 ## 5. Other useful commands

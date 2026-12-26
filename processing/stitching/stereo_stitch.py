@@ -1329,11 +1329,27 @@ def _cmd_process_single(args):
     use_ffmpeg = _have_ffmpeg()
     if use_ffmpeg:
         encoder = _pick_encoder(args.encoder, out_w, out_h)
-        args._codec_args = _codec_args(encoder, args.crf, args.preset)
+        crf = args.crf if args.crf is not None else DEFAULT_CRF[encoder]
+        args._codec_args = _codec_args(encoder, crf, args.preset)
         workers = args.workers if args.workers > 0 else max(1, min(6, (os.cpu_count() or 2) // 2))
         if encoder == "h264_nvenc":
-            workers = min(workers, 3)   # consumer GPUs limit simultaneous NVENC sessions
-        print(f"[process] encoder: {encoder}")
+            workers = min(workers, 6)   # consumer GPUs limit simultaneous NVENC sessions
+        print(f"[process] encoder: {encoder}, crf {crf}")
+        # --encoder cpu means the processor does everything, unless --join says otherwise
+        if args.join == "card" or (args.join == "auto" and args.encoder != "cpu"):
+            problem = _card_problem(args, cfg)
+            if problem is None:
+                print("[process] joining the pictures on the graphics card")
+                size = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                try:
+                    processed = _process_on_card(args, stitcher, *size, fps, out_w, out_h, start_frame, end_frame,
+                                                 args._codec_args, end_certain)
+                    cap.release()
+                    print(f"[process] wrote {processed} frames -> {args.output}")
+                    return
+                except Exception as ex:
+                    problem = f"{type(ex).__name__}: {ex}"
+            print(f"[process] not using the graphics card to join the pictures: {problem}")
         if workers > 1 and (end_frame - start_frame) >= 300:
             cap.release()
             processed = _process_parallel(args, fps, out_w, out_h, start_frame, end_frame,
@@ -1386,6 +1402,10 @@ def _pick_encoder(choice, out_w, out_h):
         print("[process] NVENC is not available (needs an NVIDIA GPU, a current driver and an "
               "ffmpeg build with NVENC); using the CPU encoder.")
     return "libx264"
+
+
+# These look equally good. How they were chosen: processing/README.md
+DEFAULT_CRF = {"h264_nvenc": 24, "libx264": 18}
 
 
 def _codec_args(encoder, crf, preset):
@@ -1484,26 +1504,10 @@ def _chunk_worker(job):
         return idx, None, 0, f"{type(ex).__name__}: {ex}"
 
 
-def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_args, workers,
-                      end_certain=True):
-    """Resumable parallel render: finished chunks are kept on disk, so after a crash, a sleep
-    or Ctrl+C, running the same command again continues where it stopped."""
-    import multiprocessing as mp
-    import shutil
-    import time
-    total = end_frame - start_frame
-    chunk_len = max(150, -(-total // (workers * 4)))
-    bounds = []
-    s = start_frame
-    while s < end_frame:
-        bounds.append((s, min(s + chunk_len, end_frame)))
-        s += chunk_len
-    n_chunks = len(bounds)
-
+def _open_work_dir(args, manifest):
+    """The folder for the finished parts. Parts made with other settings are deleted."""
     work_dir = os.path.abspath(args.output) + ".chunks"
-    manifest = dict(video=_file_sig(args.video), config=_file_sig(args.config), start=start_frame,
-                    end=end_frame, chunk_len=chunk_len, scale=args.scale, codec=codec_args,
-                    size=[out_w, out_h], blend=args.blend_width)
+    import shutil
     mpath = os.path.join(work_dir, "manifest.json")
     if os.path.isdir(work_dir):
         try:
@@ -1517,6 +1521,318 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
     os.makedirs(work_dir, exist_ok=True)
     with open(mpath, "w", encoding="utf-8") as f:
         json.dump(manifest, f)
+    return work_dir
+
+
+def _join_chunks(args, work_dir, files):
+    """Put the finished parts together, with the sound if asked, and delete them."""
+    import shutil
+    listfile = os.path.join(work_dir, "list.txt")
+    with open(listfile, "w", encoding="utf-8") as f:
+        for p in files:
+            p = p.replace("\\", "/").replace("'", "'\\''")
+            f.write(f"file '{p}'\n")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listfile]
+    audio_present = args.keep_audio and _source_has_audio(args.video)
+    if audio_present:
+        if args.start:
+            cmd += ["-ss", str(args.start)]
+        cmd += ["-i", args.video]
+        if args.end:
+            cmd += ["-t", str(args.end - (args.start or 0))]
+    elif args.keep_audio:
+        print("[process] --keep-audio requested but source has no audio stream, skipping.")
+    cmd += ["-map", "0:v:0", "-c:v", "copy"]
+    if audio_present:
+        cmd += ["-map", "1:a:0", "-c:a", "aac", "-shortest"]
+    cmd += [args.output]
+    r = subprocess.run(cmd, capture_output=True)
+    if r.returncode != 0:
+        print(r.stderr.decode(errors="ignore")[-2000:])
+        sys.exit(f"[process] ffmpeg could not join the chunks (they are kept in {work_dir}).")
+    shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _card_problem(args, cfg):
+    """Why the graphics card can't join the pictures of this video, or None if it can."""
+    if args.scale != 1.0:
+        return "--scale needs the processor"
+    try:
+        import torch
+    except Exception as ex:
+        return f"PyTorch can't be used ({type(ex).__name__})"
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        return "PyTorch finds no NVIDIA card"
+    info = _color_info(args.video)
+    if info.get("pix_fmt") != "yuv420p" or info.get("color_range") == "pc":
+        return f"the video's color format isn't supported ({info.get('pix_fmt')}, {info.get('color_range')})"
+    return None
+
+
+def _color_info(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                        "stream=pix_fmt,color_range,color_space", "-of", "json", path],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout)["streams"][0]
+    except (ValueError, LookupError):
+        return {}
+
+
+def _yuv_to_rgb(kr, kb):
+    """Matrix from (Y - 16, U - 128, V - 128) to RGB from 0 to 1."""
+    y, c, kg = 1 / 219, 1 / 224, 1 - kr - kb
+    return np.array([[y, 0, 2 * (1 - kr) * c],
+                     [y, -2 * kb * (1 - kb) / kg * c, -2 * kr * (1 - kr) / kg * c],
+                     [y, 2 * (1 - kb) * c, 0]])
+
+
+class _CardStitcher:
+    """Does what _read_frame() and Stitcher.stitch() do, on the graphics card and for several frames
+    at once. All the steps (widen, turn, lens correction, warp, crop) are combined into one table that
+    says for each pixel of the result where it is in the recording. Works on the video's own YUV
+    planes, so nothing has to be converted to RGB and back."""
+
+    def __init__(self, stitcher, frame_w, frame_h, out_w, out_h, bt709):
+        import torch
+        self.torch, self.w, self.h, self.out_w, self.out_h = torch, frame_w, frame_h, out_w, out_h
+        cfg = stitcher.cfg
+        cx, cy = stitcher.crop[:2] if stitcher.crop else (0, 0)
+        view = np.s_[cy:cy + out_h, cx:cx + out_w]
+        ox, oy = stitcher.M_left_offset
+        u, v = np.meshgrid(np.arange(cx, cx + out_w, dtype=np.float32), np.arange(cy, cy + out_h, dtype=np.float32))
+        right = build_right_map(cfg)
+        if right is None:
+            m = np.linalg.inv(stitcher.M_right)
+            d = m[2, 0] * u + m[2, 1] * v + m[2, 2]
+            right = ((m[0, 0] * u + m[0, 1] * v + m[0, 2]) / d, (m[1, 0] * u + m[1, 1] * v + m[1, 2]) / d)
+        else:
+            right = right[0][view], right[1][view]
+        lens = stitcher.maps and cv2.convertMaps(stitcher.maps[0], stitcher.maps[1], cv2.CV_32FC1)
+        a, a_ok = self._source(cfg, u - ox, v - oy, lens, 0)
+        b, b_ok = self._source(cfg, *right, lens, 1)
+        alpha = stitcher.alpha[view][:, :, 0]
+        if ((alpha == 0) | (alpha == 1)).all():  # a hard cut: every pixel comes from one side
+            one = alpha == 1
+            self.layers = [self._layer(np.where(one, a[0], b[0]), np.where(one, a[1], b[1]), np.where(one, a_ok, b_ok))]
+        else:
+            self.layers = [self._layer(*a, alpha * a_ok), self._layer(*b, (1 - alpha) * b_ok)]
+        # OpenCV reads video marked BT.709 as such, but the result is saved as BT.601. The same is done
+        # here, so that colors are the same whichever way a game was stitched.
+        self.colors = None
+        if bt709:
+            m = np.linalg.inv(_yuv_to_rgb(0.299, 0.114)) @ _yuv_to_rgb(0.2126, 0.0722)
+            self.colors = [[float(x) for x in row] for row in m]
+
+    def _source(self, cfg, x, y, lens, side):
+        """Where these pixels of one corrected half are in the recorded frame, and which exist at all."""
+        hw, hh = cfg.half_size
+        x, y = np.asarray(x, np.float32), np.asarray(y, np.float32)
+        ok = (x > -0.5) & (x < hw - 0.5) & (y > -0.5) & (y < hh - 0.5)
+        if lens:
+            x, y = (cv2.remap(m, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) for m in lens)
+            ok &= (x > -0.5) & (x < hw - 0.5) & (y > -0.5) & (y < hh - 0.5)
+        x, y = np.clip(x, 0, hw - 1), np.clip(y, 0, hh - 1)
+        if cfg.rotate_halves == 180:
+            x, y = hw - 1 - x, hh - 1 - y
+        x = (x + side * hw + 0.5) * self.w / (2 * hw) - 0.5
+        y = (y + 0.5) * self.h / hh - 0.5
+        return (x, y), ok
+
+    def _layer(self, x, y, weight):
+        """(places in the brightness plane, places in the color planes, weights for both)"""
+        def places(x, y, w, h):
+            g = np.stack([(x + 0.5) * 2 / w - 1, (y + 0.5) * 2 / h - 1], -1).astype(np.float32)
+            return self.torch.from_numpy(g).cuda()[None]
+        weight = self.torch.from_numpy(np.ascontiguousarray(weight, np.float32)).cuda()
+        full = places((x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5, self.w // 2, self.h // 2)
+        return places(x, y, self.w, self.h), full, weight
+
+    def stitch(self, frames):
+        """NV12 frames (n, bytes) -> NV12 frames (n, bytes)"""
+        torch, w, h, n = self.torch, self.w, self.h, len(frames)
+        with torch.inference_mode():
+            raw = torch.from_numpy(frames).cuda()
+            y = raw[:, :w * h].view(n, 1, h, w).float() - 16
+            c = raw[:, w * h:].view(n, h // 2, w // 2, 2).permute(0, 3, 1, 2).float() - 128
+            out_y = out_c = 0
+            for at_y, at_c, weight in self.layers:
+                out_y = out_y + self._sample(y, at_y) * weight
+                # color at every pixel: the brightness needs it for the color conversion
+                out_c = out_c + self._sample(c, at_c) * weight
+            if self.colors:
+                (yy, yu, yv), (_, uu, uv), (_, vu, vv) = self.colors
+                cu, cv = out_c[:, :1], out_c[:, 1:]
+                out_y = yy * out_y + yu * cu + yv * cv
+                out_c = torch.cat([uu * cu + uv * cv, vu * cu + vv * cv], 1)
+            out_c = torch.nn.functional.avg_pool2d(out_c, 2)
+            out_y = (out_y + 16).round().clamp(16, 235).byte().reshape(n, -1)
+            out_c = (out_c + 128).round().clamp(16, 240).byte().permute(0, 2, 3, 1).reshape(n, -1)
+            return torch.cat([out_y, out_c], 1).cpu().numpy()
+
+    def _sample(self, planes, places):
+        return self.torch.nn.functional.grid_sample(planes, places.expand(len(planes), -1, -1, -1), mode="bilinear",
+                                                    padding_mode="border", align_corners=False)
+
+
+def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_frame, end_frame, codec_args,
+                     end_certain=True):
+    """Reads, joins and saves with the graphics card, in one pass through the video. Finished parts
+    are kept on disk as in _process_parallel(), so running the same command again continues."""
+    import queue
+    import tempfile
+    import threading
+    part_len, batch = 1800, 6
+    total = end_frame - start_frame
+    parts = [(s, min(s + part_len, end_frame)) for s in range(start_frame, end_frame, part_len)]
+    work_dir = _open_work_dir(args, dict(
+        video=_file_sig(args.video), config=_file_sig(args.config), start=start_frame, end=end_frame,
+        chunk_len=part_len, codec=codec_args, size=[out_w, out_h], blend=args.blend_width, join="card"))
+
+    def path(i):
+        return os.path.join(work_dir, f"chunk_{i:05d}.mp4")
+
+    counts = []
+    while len(counts) < len(parts) and os.path.exists(path(len(counts)) + ".done"):
+        with open(path(len(counts)) + ".done") as f:
+            counts.append(int(f.read()))
+    if counts:
+        print(f"[process] resuming: {len(counts)} of {len(parts)} chunks are already finished")
+    if len(counts) < len(parts):
+        card = _CardStitcher(stitcher, frame_w, frame_h, out_w, out_h,
+                             _color_info(args.video).get("color_space") == "bt709")
+        size = frame_w * frame_h * 3 // 2
+        first = parts[len(counts)][0]
+        log = tempfile.TemporaryFile()  # not a pipe: nobody reads it until the end
+        # Counts frames from the beginning, because seeking in these recordings can be off by some.
+        # passthrough: every frame once, whatever its time says, like OpenCV.
+        reader = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-loglevel", "error", "-hwaccel", "cuda", "-i", args.video, "-map", "0:v:0",
+             "-vf", f"trim=start_frame={first}:end_frame={end_frame}", "-fps_mode", "passthrough",
+             "-f", "rawvideo", "-pix_fmt", "nv12", "-"], stdout=subprocess.PIPE, stderr=log, bufsize=0)
+        waiting, ready, stop, failed = queue.Queue(3), queue.Queue(3), threading.Event(), []
+
+        def put(q, item):
+            while not stop.is_set():
+                try:
+                    return q.put(item, timeout=0.5)
+                except queue.Full:
+                    pass
+
+        def get(q):
+            while not stop.is_set():
+                try:
+                    return q.get(timeout=0.5)
+                except queue.Empty:
+                    pass
+
+        def read():
+            try:
+                for i in range(len(counts), len(parts)):
+                    left = parts[i][1] - parts[i][0]
+                    while left:
+                        want = min(batch, left)
+                        buf, got = bytearray(want * size), 0
+                        while got < len(buf):
+                            n = reader.stdout.readinto(memoryview(buf)[got:])
+                            if not n:
+                                break
+                            got += n
+                        frames = got // size
+                        if frames:
+                            put(waiting, (i, np.frombuffer(buf, np.uint8, frames * size).reshape(frames, size)))
+                        if frames < want or stop.is_set():
+                            return
+                        left -= want
+            except Exception as ex:
+                failed.append(ex)
+                stop.set()
+            finally:
+                put(waiting, None)
+
+        t0, already = time.time(), sum(counts)
+        savers = []
+
+        def save():
+            current, saver, n = None, None, 0
+
+            def finish():
+                saver.stdin.close()
+                if saver.wait():
+                    raise RuntimeError("ffmpeg could not save the video")
+                os.replace(path(current) + ".part.mp4", path(current))
+                with open(path(current) + ".done", "w") as f:
+                    f.write(str(n))
+                counts.append(n)
+                done = sum(counts)
+                rate = (done - already) / max(0.001, time.time() - t0)
+                print(f"[process] {done}/{total} frames done ({len(counts)}/{len(parts)} chunks), {rate:.1f} fps, "
+                      f"about {(total - done) / rate / 3600:.2f} h left", flush=True)
+
+            try:
+                while (item := get(ready)) is not None:
+                    i, frames = item
+                    if i != current:
+                        if saver:
+                            finish()
+                        current, n = i, 0
+                        saver = subprocess.Popen(
+                            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "nv12",
+                             "-s", f"{out_w}x{out_h}", "-r", str(fps), "-i", "-", "-an"] + codec_args
+                            + [path(i) + ".part.mp4"], stdin=subprocess.PIPE, stderr=log)
+                        savers.append(saver)
+                    saver.stdin.write(frames)
+                    n += len(frames)
+                if saver and not stop.is_set():
+                    finish()
+            except Exception as ex:
+                failed.append(ex)
+                stop.set()
+
+        threads = [threading.Thread(target=t, daemon=True) for t in (read, save)]
+        for t in threads:
+            t.start()
+        try:
+            while (item := get(waiting)) is not None:
+                put(ready, (item[0], card.stitch(item[1])))
+            put(ready, None)
+            threads[1].join()
+        finally:
+            stop.set()
+            for p in [reader, *savers]:
+                if p.poll() is None:
+                    p.kill()
+            for t in threads:
+                t.join(10)
+        if failed:
+            log.seek(0)
+            print(log.read()[-1500:].decode(errors="ignore"))
+            raise failed[0]
+    done = sum(counts)
+    if done < total and (not done or (end_certain and total - done > 300)):
+        raise RuntimeError(f"only {done} of {total} frames were read")
+    _join_chunks(args, work_dir, [path(i) for i in range(len(counts))])
+    return done
+
+
+def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_args, workers,
+                      end_certain=True):
+    """Resumable parallel render: finished chunks are kept on disk, so after a crash, a sleep
+    or Ctrl+C, running the same command again continues where it stopped."""
+    import multiprocessing as mp
+    import time
+    total = end_frame - start_frame
+    chunk_len = max(150, -(-total // (workers * 4)))
+    bounds = []
+    s = start_frame
+    while s < end_frame:
+        bounds.append((s, min(s + chunk_len, end_frame)))
+        s += chunk_len
+    n_chunks = len(bounds)
+
+    work_dir = _open_work_dir(args, dict(video=_file_sig(args.video), config=_file_sig(args.config), start=start_frame,
+                    end=end_frame, chunk_len=chunk_len, scale=args.scale, codec=codec_args,
+                    size=[out_w, out_h], blend=args.blend_width))
 
     def final_path(i):
         return os.path.join(work_dir, f"chunk_{i:05d}.mp4")
@@ -1585,33 +1901,9 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
         sys.exit(f"[process] {len(missing)} chunk(s) could not be finished. Finished chunks are kept "
                  f"in {work_dir}; run the same command again to resume.")
 
-    listfile = os.path.join(work_dir, "list.txt")
-    with open(listfile, "w", encoding="utf-8") as f:
-        for i in range(n_chunks):
-            if accepted.get(i, 0) == 0:
-                continue
-            p = final_path(i).replace("\\", "/").replace("'", "'\\''")
-            f.write(f"file '{p}'\n")
-    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listfile]
-    audio_present = args.keep_audio and _source_has_audio(args.video)
-    if audio_present:
-        if args.start:
-            cmd += ["-ss", str(args.start)]
-        cmd += ["-i", args.video]
-        if args.end:
-            cmd += ["-t", str(args.end - (args.start or 0))]
-    elif args.keep_audio:
-        print("[process] --keep-audio requested but source has no audio stream, skipping.")
-    cmd += ["-map", "0:v:0", "-c:v", "copy"]
-    if audio_present:
-        cmd += ["-map", "1:a:0", "-c:a", "aac", "-shortest"]
-    cmd += [args.output]
-    r = subprocess.run(cmd, capture_output=True)
-    if r.returncode != 0:
-        print(r.stderr.decode(errors="ignore")[-2000:])
-        sys.exit(f"[process] ffmpeg could not join the chunks (they are kept in {work_dir}).")
-    shutil.rmtree(work_dir, ignore_errors=True)
+    _join_chunks(args, work_dir, [final_path(i) for i in range(n_chunks) if accepted.get(i, 0)])
     return sum(accepted.values())
+
 
 def _process_via_opencv(cap, stitcher, args, fps, out_w, out_h, start_frame, end_frame):
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -2081,7 +2373,11 @@ def build_parser():
                             "1 = single process")
     p_pr.add_argument("--encoder", choices=["auto", "cpu", "nvenc"], default="auto",
                        help="video encoder: nvenc = NVIDIA GPU, cpu = libx264, auto = nvenc if it works")
-    p_pr.add_argument("--crf", type=int, default=18, help="quality, lower = better (default 18)")
+    p_pr.add_argument("--join", choices=["auto", "cpu", "card"], default="auto",
+                       help="what joins the two pictures: card = NVIDIA GPU (needs PyTorch, much faster), "
+                            "cpu = processor, auto = card if it works and --encoder isn't cpu")
+    p_pr.add_argument("--crf", type=int, default=None,
+                       help="quality, lower = better (default: 24 with nvenc, 18 with the CPU encoder)")
     p_pr.add_argument("--preset", default="medium",
                        help="libx264 speed preset, e.g. veryfast, fast, medium (default medium)")
     p_pr.add_argument("--keep-audio", action="store_true", help="mux original audio (needs ffmpeg)")

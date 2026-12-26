@@ -166,7 +166,7 @@ repeated, and after **Stop** it goes on where it left off.
 | | |
 |---|---|
 | `soccervideo/` | the app |
-| `processing/stitching/`, `processing/metrics/` | the scripts that do the work, with their own Python environment |
+| `processing/stitching/`, `processing/metrics/` | the scripts that do the work, with their own Python environment. Speed, quality settings and tests: [processing/README.md](processing/README.md) |
 | `calibrations/` | how the two pictures fit together |
 | `fields/` | the fields that were measured, and the spots to click |
 | `tests/` | `.venv\Scripts\python -m unittest discover tests` |
