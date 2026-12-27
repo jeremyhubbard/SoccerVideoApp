@@ -1,0 +1,3 @@
+[submodule "stereorec"]
+	path = stereorec
+	url = https://github.com/jeremyhubbard/stereorec.git

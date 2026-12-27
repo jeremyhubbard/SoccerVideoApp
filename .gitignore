@@ -3,8 +3,6 @@ __pycache__/
 *.pyc
 build/
 dist/
-# The camera's software, a Git project of its own. Remove this line when it becomes a submodule.
-/stereorec/
 # Model files: large, and downloaded separately.
 *.pt
 *.pth

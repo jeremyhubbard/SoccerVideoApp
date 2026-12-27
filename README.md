@@ -9,6 +9,14 @@ Double-click `Soccer Video.bat` (Windows), or run `.venv/bin/python -m soccervid
 
 ## Install
 
+Get the project together with the camera's software, which is a submodule:
+
+```
+git clone --recurse-submodules https://github.com/jeremyhubbard/SoccerVideoApp.git
+```
+
+If the folder `stereorec` is empty, run `git submodule update --init`.
+
 Needs [uv](https://docs.astral.sh/uv/) and [ffmpeg](https://ffmpeg.org/). In this folder:
 
 ```
@@ -170,10 +178,20 @@ repeated, and after **Stop** it goes on where it left off.
 | `calibrations/` | how the two pictures fit together |
 | `fields/` | the fields that were measured, and the spots to click |
 | `tests/` | `.venv\Scripts\python -m unittest discover tests` |
-| `stereorec/` | the camera's software, for the copying tests. Not in this project's Git: `git clone https://github.com/jeremyhubbard/stereorec.git stereorec` |
+| `stereorec/` | the camera's software, for the copying tests. A Git submodule: its own project, [stereorec](https://github.com/jeremyhubbard/stereorec), at a fixed version |
 
 The scripts were copied from `VideoEditingScripts` and `PlayerMetrics` on 2026-12-23. Different from those:
 any graphics card PyTorch supports can be used, and stitching clips under 10 seconds no longer hangs.
+
+## License
+
+Copyright 2026 jeremyhubbard. Licensed under the [GNU Affero General Public License, version 3](LICENSE) (AGPL-3.0),
+because the player metrics use [Ultralytics YOLO](https://github.com/ultralytics/ultralytics), which has that license.
+
+Parts with a license of their own:
+
+* `stereorec/`: [Apache License 2.0](https://github.com/jeremyhubbard/stereorec/blob/main/LICENSE)
+* `processing/metrics/reid_model/osnet_ain.py`, from Torchreid: [MIT License](processing/metrics/reid_model/LICENSE)
 
 ## Next
 
