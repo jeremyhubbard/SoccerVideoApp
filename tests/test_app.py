@@ -5,6 +5,7 @@
 The copying tests need the StereoRec project in the folder stereorec, or where STEREOREC_REPO says.
 """
 
+import dataclasses
 import json
 import os
 import shutil
@@ -26,7 +27,7 @@ from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QInputDialog, QMessageBox, QPushButton, QTableWidget  # noqa: E402
 
-from soccervideo import check, drives, endurance, find, games, pi, ready, rehearsal, results, steps  # noqa: E402
+from soccervideo import check, check_details, drives, endurance, find, games, pi, ready, rehearsal, results, steps  # noqa: E402
 from soccervideo.camera_dialog import CameraDialog  # noqa: E402
 from soccervideo.colors_dialog import ColorsDialog, difference  # noqa: E402
 from soccervideo.graphs import Graphs, scale  # noqa: E402
@@ -498,9 +499,88 @@ class CheckTest(Folder):
         self.assertEqual(self.judged(self.video(rate=25)), {"Frame rate": "bad"})
         gap = self.video(seconds=20, extra=["-bsf:v", "setts=ts=TS+gte(N\\,300)*60"])
         found = check.measure(gap)
-        self.assertAlmostEqual(found.longest_gap, 2.03, delta=0.1)
-        self.assertAlmostEqual(found.gap_at, 10, delta=0.2)
+        self.assertEqual(len(found.skips), 1)
+        self.assertAlmostEqual(found.skips[0][0], 10, delta=0.2)
+        self.assertAlmostEqual(found.skips[0][1], 2, delta=0.1)
         self.assertEqual(self.judged(gap)["Gaps"], "bad")
+
+    def test_several_skips(self):
+        # 0.2 s at 5 s, 0.4 s at 10 s, and the sound is complete
+        found = check.measure(self.video(seconds=20, extra=["-bsf:v", "setts=ts=TS+gte(N\\,150)*6+gte(N\\,300)*12"]))
+        self.assertEqual([round(skip[1], 1) for skip in found.skips], [0.2, 0.4])
+        self.assertEqual((found.holes, round(found.thinned_s, 1)), ([], 0))
+        gaps = next(r for r in check.judge(found) if r.what == "Gaps")
+        self.assertEqual(gaps.level, "look")
+        self.assertIn("2 times, 0.6 s in all. 0.2 s at 0:05, 0.4 s at 0:10.", gaps.detail)
+        # in the second part, after 60 s of pictures; stitching leaves out the pauses
+        gaps = next(r for r in check.judge(found, False, 1800) if r.what == "Gaps")
+        self.assertIn("0.2 s at 0:05 (1:05 when stitched), 0.4 s at 0:10 (1:10 when stitched).", gaps.detail)
+
+    def test_every_noticeable_skip_is_listed(self):
+        skips = [(n * 10, 0.1 + 0.3 * (n % 2), n * 300) for n in range(1, 13)]
+        detail = check._skips(skips, "Gaps", "The picture stops").detail
+        self.assertIn("12 times, 3.0 s in all. The 6 longest: 0.4 s at 0:10, 0.4 s at 0:30,", detail)
+        self.assertEqual(check._skips([(n, 2, n) for n in range(90)], "Gaps", "").detail.count(" at "), check._SHOWN)
+
+    def test_the_details(self):
+        lens = check.Lens(100, 40, 4)
+        skips = [(197.8, 1.74, 5934)] + [(300 + n, 0.1, 9000 + n) for n in range(30)]
+        first = check.Measured(seconds=600, pictures=17900, rate=29.8, sound_seconds=602, sound_late=-0.02, loudest=-12.5, lenses=[lens, lens])
+        second = dataclasses.replace(first, skips=skips, holes=[(3700.04, 0.5)], damaged=2, thinned_s=1)
+        some = [check.Part("video.ts", first, False, 0), check.Part("video_2.ts", second, False, 60000)]
+        text = check_details.text("Final", some)
+        for expected in (
+            "===== Final", "All 2 parts", "Skips in the picture: 31, 4.74 s in all", "--- video_2.ts", "Frame rate: 29.800",
+            "Number: 31, of which 1 longer than 0.25 s", "Longest: 1.74 s", "Damaged places: 2", "besides those: about 30",
+            "Starts 0.02 s before the picture", "Loudest: -12.5 dB", "Brightness: 100", "Longest time without any change: 4 s",
+        ):
+            self.assertIn(expected, text)
+        self.assertRegex(text, r"3:17\.8 +1\.74 +36:37\.8\n")
+        self.assertRegex(text, r"1:01:40\.0 +0\.50\n")
+        self.assertEqual(text.count("  0.10  "), 30)  # every one
+        # without all parts, nothing about stitching. And files with next to nothing in them
+        alone = check_details.text("", [check.Part("video.ts", second, True, None)])
+        self.assertNotIn("stitched", alone)
+        self.assertNotIn("All 1", alone)
+        self.assertIn("corrected its clock", alone)
+        self.assertIn("no readable picture", check_details.text("", [check.Part("a", check.Measured(), False, 0)]))
+        self.assertIn("Sound\n  None", check_details.text("", [check.Part("a", check.Measured(seconds=9, pictures=270), False, 0)]))
+
+    def test_how_bad_skips_are(self):
+        for skips, level in (
+            ([], "ok"), ([(5, 0.1)], "ok"), ([(5, 0.3)], "look"), ([(n, 0.2) for n in range(6)], "look"),
+            ([(5, 1.2)], "bad"), ([(n, 0.2) for n in range(30)], "bad"),
+        ):
+            self.assertEqual(check._skips(skips, "Gaps", "The picture stops").level, level, skips)
+
+    def test_single_missing_pictures(self):
+        def gaps(thinned, rate=30.0, first=False):
+            found = check.Measured(seconds=5400, pictures=161000, rate=rate, thinned_s=thinned)
+            return next(r for r in check.judge(found, first) if r.what == "Gaps")
+
+        self.assertEqual((gaps(2).level, gaps(30, rate=25).level, gaps(30, first=True).level), ("ok", "ok", "ok"))
+        self.assertEqual(gaps(30).level, "look")
+        self.assertIn("900 single pictures", gaps(30).detail)
+        # every 150th picture is missing
+        found = check.measure(self.video(seconds=100, extra=["-bsf:v", "setts=ts=TS+floor(N/150)"]))
+        self.assertEqual(found.skips, [])
+        self.assertAlmostEqual(found.thinned_s, 19 / 30, delta=0.05)
+
+    def test_holes_in_the_sound(self):
+        hole = self.video(seconds=20, extra=["-c:a", "aac", "-ar", "48000", "-bsf:a", "setts=ts=TS+gte(N\\,469)*0.5/TB"])
+        found = check.measure(hole)
+        self.assertEqual((len(found.holes), found.skips), (1, []))
+        self.assertAlmostEqual(found.holes[0][0], 10, delta=0.2)
+        self.assertAlmostEqual(found.holes[0][1], 0.5, delta=0.02)
+        self.assertEqual(self.judged(hole), {"Gaps in the sound": "look"})
+        self.assertNotIn("Gaps in the sound", [r.what for r in check.judge(found, True)])
+        # spread over 2 s, and the normal unsteadiness of up to 0.007 s
+        step = 1024 / 48000
+        times = [n * step + 0.007 * (n % 3 - 1) + 0.4 * min(1, max(0, n * step - 30) / 2) for n in range(3000)]
+        (at, seconds), = check._holes(times)
+        self.assertAlmostEqual(at, 30, delta=0.5)
+        self.assertAlmostEqual(seconds, 0.4, delta=0.03)
+        self.assertEqual(check._holes([n * step + 0.007 * (n % 3 - 1) for n in range(3000)]), [])
 
     def test_damage(self):
         file = self.video(seconds=10)
@@ -584,10 +664,10 @@ class CheckTest(Folder):
             self.assertEqual({r.what: r.level for r in some if r.level != results.OK}, expected, change)
 
     def ready(self, camera, stopped=lambda: False):
-        places, make = [], tempfile.mkdtemp
+        self.parts, places, make = [], [], tempfile.mkdtemp
         with mock.patch.object(tempfile, "mkdtemp", lambda **k: places.append(make(dir=self.dir)) or places[-1]):
             try:
-                return {r.what: r.level for r in ready.ready(camera, lambda *a: None, stopped, self.dir / "picture.jpg")}
+                return {r.what: r.level for r in ready.ready(camera, lambda *a: None, stopped, self.dir / "picture.jpg", False, self.parts)}
             finally:
                 self.assertFalse([place for place in places if os.path.exists(place)])  # the video isn't kept
 
@@ -605,6 +685,7 @@ class CheckTest(Folder):
         found = self.ready(camera)
         self.assertEqual(set(found.values()), {"ok"})
         self.assertIn("Picture on the right", found)
+        self.assertIn("Pictures: 300", check_details.text("", self.parts))
         self.assertTrue((self.dir / "picture.jpg").is_file())
         with self.assertRaises(pi.Stopped):
             self.ready(camera, lambda: True)
@@ -852,7 +933,7 @@ class DrivesTest(Folder):
     def good(self, seconds, **changes):
         lens = check.Lens(100, 40, 0)
         return check.Measured(**{**dict(
-            seconds=seconds, pictures=int(seconds * 30), rate=30.0, longest_gap=0.04, sound_seconds=seconds + 3, loudest=-20,
+            seconds=seconds, pictures=int(seconds * 30), rate=30.0, sound_seconds=seconds + 3, loudest=-20,
             lenses=[lens, lens],
         ), **changes})
 
@@ -918,7 +999,8 @@ class DrivesTest(Folder):
         return folder
 
     def pull(self, stopped=lambda: False):
-        some = drives.pull(self, self.dir, lambda part, text: self.said.append(text), stopped, self.dir / "p.jpg")
+        self.parts = []
+        some = drives.pull(self, self.dir, lambda part, text: self.said.append(text), stopped, self.dir / "p.jpg", False, self.parts)
         self.details = {r.what: r.detail for r in some}
         return {r.what: r.level for r in some}
 
@@ -928,6 +1010,7 @@ class DrivesTest(Folder):
         self.events = {50: lambda: self.out("MAIN"), 130: lambda: self.back("MAIN")}
         self.lengths = {"video.ts": self.good(48, damaged=1)}  # 2 of its 50 seconds got lost
         self.assertEqual(self.pull(), self.GOOD)
+        self.assertEqual([part.name.split(" on ")[1] for part in self.parts], ["MAIN", "SPARE"])
         self.assertEqual(self.did, ["start", "stop", "pause", "resume", "picture video_2.ts"])
         self.assertRegex(self.details["Missing"], r"About (9|10|11|12) s")
         order = [next(n for n, text in enumerate(self.said) if start in text) for start in
@@ -956,6 +1039,7 @@ class DrivesTest(Folder):
         }
         self.lengths = {"video_2.ts": self.good(50)}
         self.assertEqual(self.pull(), self.GOOD)
+        self.assertEqual([part.name.split(" on ")[1] for part in self.parts], ["MAIN", "SPARE"])
         self.assertIn("That was SPARE", " ".join(self.said))
         self.assertRegex(self.details["Missing"], r"About (6|7|8|9|10) s")
 
@@ -1013,6 +1097,7 @@ class DrivesTest(Folder):
         }
         self.lengths = {"video.ts": self.good(59)}
         self.assertEqual(self.pull(), self.GOOD)
+        self.assertEqual([part.name.split(" on ")[1] for part in self.parts], ["MAIN", "SPARE"])
 
     def test_not_started_without_two_drives(self):
         self.inside = ["MAIN"]
@@ -1159,6 +1244,42 @@ class WindowTest(Folder):
             self.wait(window)
         self.assertIn("Choose a calibration first", window.said.text())
         self.assertTrue(window.start_button.isEnabled())
+
+    def test_stitching_checks_the_recording(self):
+        good, bad = results.Result(results.OK, "Gaps", "None"), results.Result(results.BAD, "Gaps", "27 times")
+        for number, (outcome, text, saved) in enumerate((
+            ([good], "done. The recording is fine.", 1), ([good, bad], "done. The check found problems", 1),
+            (OSError("Disk full"), "done. Checking the recording didn't work: Disk full", 0),
+            (pi.Stopped(), "is stitched, but its recording isn't checked", 0),
+        )):
+            storage = self.dir / str(number)
+            game = self.game(f"{number}/20261222_131124", session_id="20261222_131124")
+            self.write("calibrations/a.json", "{}")
+            window = Window(Settings(storage=str(storage)))
+            window.table.selectRow(0)
+            window.calibration.addItem("a", "a.json")
+            window.calibration.setCurrentIndex(window.calibration.findData("a.json"))
+            for metric in window.metrics.values():
+                metric.setChecked(False)
+
+            def recording(checked, said, stopped, picture, flip, parts):
+                self.assertTrue(game.stitched.is_file())  # not before
+                if isinstance(outcome, Exception):
+                    raise outcome
+                parts.append(check.Part("video.ts", check.Measured(seconds=100, pictures=3000, rate=30), False, 0))
+                return outcome
+
+            made = steps.Step("Stitching", [sys.executable, "-c", f"open({str(game.stitched)!r}, 'w').close()"], self.dir)
+            with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "CALIBRATIONS", self.dir / "calibrations"), \
+                    mock.patch.object(steps, "stitch", return_value=made), mock.patch.object(check, "recording", side_effect=recording) as ran:
+                for again in (False, True):  # the second time it's stitched already
+                    window.process()
+                    self.wait(window)
+                    if not again:
+                        self.assertIn(text, window.said.text())
+                self.assertEqual(ran.call_count, 1)
+            self.assertTrue(game.stitched.is_file())
+            self.assertEqual(["Pictures: 3000" in report.text for report in results.load(storage)], [True] * saved)
 
     def test_steps_run_report_fail_and_stop(self):
         def step(code):
@@ -1408,8 +1529,9 @@ class WindowTest(Folder):
         tab.recording.setCurrentIndex(1)
         checked = []
 
-        def recording(game, said, stopped, picture, flip):
+        def recording(game, said, stopped, picture, flip, parts):
             checked.append(game.session)
+            parts.append(check.Part("video.ts", check.Measured(seconds=1211, pictures=36330, rate=30), False, 0))
             picture.write_bytes(b"")
             if len(checked) == 2:
                 raise pi.Stopped
@@ -1421,11 +1543,23 @@ class WindowTest(Folder):
                 self.assertFalse(tab.check_button.isEnabled() or tab.ready_button.isEnabled() or tab.record_button.isEnabled())
                 self.wait(window)
                 self.assertIn(text, window.said.text())
+        self.assertEqual(window.details.toPlainText().count("Pictures: 36330"), 1)  # not of the stopped one
         self.assertEqual(checked, ["20261222_131124"] * 2)  # the choice stays
         self.assertEqual(len(list((self.dir / "Tests" / "Results").iterdir())), 2)  # nothing of the stopped one
         self.assertEqual([tab.history.item(0, n).text() for n in (1, 2)], ["Recording: 2026-12-22 13:11", "Take a look"])
         self.assertEqual([tab.found.item(1, n).text() for n in range(3)], ["Take a look", "Sound", "Silent"])
         self.assertEqual(len(window.games), 2)  # the results aren't a game
+        # the report is saved, and there after a restart
+        results.save(self.dir, "20200101_100000_recording", "Old", [results.Result(results.OK, "Length", "")])
+        window = Window(Settings(storage=str(self.dir)))
+        tab = window.tests
+        self.assertEqual((tab.report_button.isHidden(), window.details.toPlainText()), (False, ""))
+        tab.report_button.click()
+        self.assertTrue(window.details_button.isChecked())
+        self.assertIn("Pictures: 36330", window.details.toPlainText())
+        self.assertLessEqual(window.details.textCursor().blockNumber(), 1)  # at its beginning
+        tab.history.selectRow(1)
+        self.assertTrue(tab.report_button.isHidden())  # made before there were reports
 
     def test_the_ready_button(self):
         window = Window(Settings(storage=str(self.dir)))
@@ -1482,7 +1616,7 @@ class WindowTest(Folder):
         window = Window(Settings(storage=str(self.dir)))
         tab, go = window.tests, threading.Event()
 
-        def rehearse(camera, storage, say, stopped, picture, flip):
+        def rehearse(camera, storage, say, stopped, picture, flip, parts):
             while not go.wait(0.05):
                 say(-1, "Your turn\n\nUnplug the cable")
             return [results.Result(results.OK, "Recorded by itself", "Yes")]
@@ -1512,7 +1646,7 @@ class WindowTest(Folder):
             self.wait(window)
         self.assertEqual((tab.history.item(0, 1).text(), window.said.text()), ("Drive speed", "The drives are fast enough."))
 
-        def pull(camera, storage, say, stopped, picture, flip):
+        def pull(camera, storage, say, stopped, picture, flip, parts):
             while not go.wait(0.05):
                 say(-1, "Now pull out the drive MAIN.\n\nLeave SPARE in")
             return [results.Result(results.OK, "Took over", "Yes")]

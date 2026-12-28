@@ -31,6 +31,7 @@ class Report:
     results: list
     picture: Path | None = None
     samples: list = dataclasses.field(default_factory=list)  # measured during the test, see endurance.py
+    text: str = ""  # everything measured in its video, see check_details.py
 
     @property
     def level(self) -> str:
@@ -58,10 +59,10 @@ def new_stem(storage: str | Path, kind: str) -> str:
     return stem
 
 
-def save(storage: str | Path, stem: str, title: str, some: list, samples: list = ()) -> None:
+def save(storage: str | Path, stem: str, title: str, some: list, samples: list = (), text: str = "") -> None:
     report = {
         "kind": stem.rpartition("_")[2], "title": title, "when": time.strftime("%Y-%m-%d %H:%M"),
-        "results": [dataclasses.asdict(result) for result in some], "samples": list(samples),
+        "results": [dataclasses.asdict(result) for result in some], "samples": list(samples), "text": text,
     }
     file = folder(storage) / f"{stem}.json"
     new = file.with_suffix(".new")
@@ -87,7 +88,7 @@ def load(storage: str | Path) -> list:
             picture = picture_file(storage, file.stem)
             if not picture.is_file():
                 picture = None
-            found.append(Report(str(data["kind"]), str(data["title"]), str(data["when"]), some, picture, samples))
+            found.append(Report(str(data["kind"]), str(data["title"]), str(data["when"]), some, picture, samples, str(data.get("text", ""))))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return found

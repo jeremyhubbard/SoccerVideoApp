@@ -5,21 +5,23 @@ from __future__ import annotations
 import re
 import shutil
 import time
+import traceback
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QFontDatabase, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from soccervideo import ball, games, pi, steps
+from soccervideo import ball, games, pi, results, steps
 from soccervideo.camera_dialog import CameraDialog
 from soccervideo.measure_screens import MeasureScreens
+from soccervideo.pi import PiError, Stopped
 from soccervideo.settings import Settings
-from soccervideo.tests_tab import TestsTab
+from soccervideo.tests_tab import TestsTab, check_and_save
 from soccervideo.work import Job, video_minutes
 
 SHIRTS = ("white", "blue", "red", "dark")
@@ -131,6 +133,7 @@ class Window(MeasureScreens, QMainWindow):
         self.details_button = QPushButton("Details")
         self.details_button.setCheckable(True)
         self.details = QPlainTextEdit(readOnly=True, maximumBlockCount=5000)
+        self.details.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))  # some of it is in columns
         self.details.setVisible(False)
         self.details_button.toggled.connect(self.details.setVisible)
         bottom = QHBoxLayout()
@@ -150,7 +153,7 @@ class Window(MeasureScreens, QMainWindow):
 
     def _options(self) -> QGroupBox:
         box = QGroupBox("What to do with the selected games")
-        self.stitch = QCheckBox("Stitch the two pictures into one wide video")
+        self.stitch = QCheckBox("Stitch the two pictures into one wide video, and check the recording")
         self.stitch.setChecked("stitch" in self.settings.steps)
         self.calibration = QComboBox()
         self.calibrate_button = QPushButton("New calibration...")
@@ -318,6 +321,15 @@ class Window(MeasureScreens, QMainWindow):
         self.show_game()
         job.start()
 
+    def show_details(self, text: str) -> None:
+        """Open the Details panel with this text, from its first line."""
+        self.details_button.setChecked(True)
+        self.details.appendPlainText(text)
+        document = self.details.document()
+        start = document.findBlockByNumber(max(0, document.blockCount() - text.count("\n") - 1))
+        self.details.moveCursor(QTextCursor.End)
+        self.details.setTextCursor(QTextCursor(start))
+
     def show_progress(self, fraction: float, text: str) -> None:
         self.said.setText(text)
         self.bar.setRange(0, 1000 if fraction >= 0 else 0)  # 0 to 0 shows "busy"
@@ -338,27 +350,52 @@ class Window(MeasureScreens, QMainWindow):
             QMessageBox.information(self, "Nothing to do", "Tick what to do first.")
             return
         self.remember()
+        storage, flip, checked = self.settings.storage, self.settings.flip, []
 
         def work(job: Job) -> str:
             steps.check_tools()
             told = []
             for game in some:
+                found = ""
                 try:
                     if stitch and not game.stitched.is_file():
                         job.do(steps.stitch(game, calibration))
                         shutil.copyfile(steps.CALIBRATIONS / calibration, game.folder / "calibration.json")
+                        found = self.check_stitched(job, storage, game, flip)
+                        checked.append(game)
                     if metrics:
                         for step in steps.metrics(game, team, keeper, video_minutes(game.stitched)):
                             job.do(step)
                         if not game.players_named:
-                            told.append(f"{game.title}: the players are found, but don't have names yet. Click Name the players...")
+                            told.append(f"{game.title}: the players are found, but don't have names yet. Click Name the players...{found}")
                             continue
-                    told.append(f"{game.title}: done.")
+                    told.append(f"{game.title}: done.{found}")
                 except steps.NotReady as exc:  # the other games can still go on
-                    told.append(f"{game.title}: {exc}")
+                    told.append(f"{game.title}: {exc}{found}")
             return "\n".join(told)
 
-        self.begin(work)
+        self.begin(work, lambda job: self.tests.load(newest=True) if checked else None)
+
+    @staticmethod
+    def check_stitched(job: Job, storage: str, game, flip: bool) -> str:
+        """Check the recording of a game that was just stitched. Returns what to tell the user about it.
+
+        After stitching, so the video is there whatever happens here. Measuring goes on in any case.
+        """
+        try:
+            level = results.worst(check_and_save(job, storage, game, flip))
+        except Stopped:
+            raise PiError(
+                f"Stopped. {game.title} is stitched, but its recording isn't checked. You can still do that on the Tests tab."
+            ) from None
+        except Exception as exc:
+            job.line.emit(traceback.format_exc())
+            return f" Checking the recording didn't work: {exc}"
+        return {
+            results.OK: " The recording is fine.",
+            results.LOOK: " Take a look at what the check of the recording found, on the Tests tab.",
+            results.BAD: " The check found problems in the recording: see the Tests tab.",
+        }[level]
 
     def new_calibration(self) -> None:
         game = self.selected()[0]

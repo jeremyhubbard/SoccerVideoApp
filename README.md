@@ -81,7 +81,11 @@ compare versions and enclosures.
     Copy the recordings you want to keep first: pulling out a drive while it's in use can damage what's on
     it, though that's rare.
 * **Check a recording** reads a whole recording on this computer, and looks for gaps, damaged
-  pictures, missing sound, and a covered, dark or frozen lens. About 5 minutes for a whole game.
+  pictures, missing sound, and a covered, dark or frozen lens. For gaps in the picture and in the sound it
+  says how many there are, how long they are in all, and where they are, also in the stitched video: its times
+  are different, because stitching leaves out the pauses. About 5 minutes for a whole game.
+  **Full report** shows everything that was measured, with every single skip. It's saved with the result, also
+  for the other tests that make a video. Results from before 2026-12-28 don't have one.
 * **Record to this computer:** the video comes straight here while it's recorded. Nothing is stored on
   the camera's USB drives, and it doesn't need one. **Stop** ends it. If the connection drops, the
   recording stops and what arrived is kept. These recordings are marked "Test" in the list of games.
@@ -147,7 +151,8 @@ repeated, and after **Stop** it goes on where it left off.
 
 * **Stitching** needs a calibration that fits the recording. Make one with **New calibration...**
   after the lenses were moved. The two that came with the app are for recordings from before
-  2026-12-22.
+  2026-12-22. After stitching, the recording is checked, like with **Check a recording**. The result is on
+  the **Tests** tab. Whatever it finds, the stitched video stays and measuring goes on.
 * **Measuring** needs a stitched video, and two things from you:
   1. **Mark the field...** Click 4 to 6 line corners in a picture of the empty field. The app shows which
      ones, measures the field (about 2 minutes), and asks if the result fits.

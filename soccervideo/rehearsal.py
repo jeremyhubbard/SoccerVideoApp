@@ -49,7 +49,10 @@ def _sessions(camera: Pi) -> dict | None:
         return None
 
 
-def rehearse(camera: Pi, storage: Path, say: Callable, stopped: Callable, picture: Path, flip: bool = False) -> list:
+def rehearse(
+    camera: Pi, storage: Path, say: Callable, stopped: Callable, picture: Path, flip: bool = False, parts: list | None = None
+) -> list:
+    """parts: see check.recording()."""
     check.need_ffmpeg()
     say(-1, "Asking the camera...")
     ready.must_be_ready(camera)
@@ -107,7 +110,7 @@ def rehearse(camera: Pi, storage: Path, say: Callable, stopped: Callable, pictur
     else:
         some.insert(0, Result(OK, "Recorded by itself", "Yes, without a network and without this app"))
     game = games.read_game(folder)
-    found = check.recording(game, say, stopped, picture, flip)
+    found = check.recording(game, say, stopped, picture, flip, parts)
     if game.size < SHORT_S * check.BYTES_PER_SECOND:
         some.append(Result(LOOK, "Rehearsal", "The recording is under a minute, which doesn't say much. Let it record longer next time."))
     return some + found

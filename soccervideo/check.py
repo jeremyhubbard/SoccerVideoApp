@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,13 @@ _FROZEN = 5
 _SAME = 0.2
 _START_S = 3  # not counted for the frame rate: the first pictures arrive in a bunch
 _DARKER = 80  # between the lenses. A lit and a dim room side by side give about 60.
+# A skip: this much longer than normal between two pictures, or this much sound missing. In good recordings
+# pictures are at most 0.076 s apart, and the sound is never more than 0.01 s off (measured 2026-12-28).
+_SKIP_S = 0.05
+_HOLE_S = 0.08
+_HOLE_SPREAD_S = 3  # ffmpeg can spread a hole in the sound over about 2 s
+NOTICED_S = 0.25  # a skip that somebody watching would notice
+_SHOWN = 20  # at most this many skips are listed, the longest ones
 _CLOCK_PART_S = 90  # a first part up to this long is from the clock being corrected after power-up
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LENSES = ("left", "right")
@@ -44,13 +52,24 @@ class Measured:
     seconds: float = 0
     pictures: int = 0
     rate: float = 0  # pictures per second
-    longest_gap: float = 0  # seconds between two pictures
-    gap_at: float = 0
+    skips: list = dataclasses.field(default_factory=list)  # (at, seconds, pictures up to there) where the picture stops
+    thinned_s: float = 0  # missing besides those, a picture here and there
+    holes: list = dataclasses.field(default_factory=list)  # (at, seconds) where sound is missing
     sound_seconds: float | None = None  # None: no sound
     sound_late: float = 0  # how much later than the picture it starts
     loudest: float | None = None  # dB, 0 is the maximum
     damaged: int = 0  # places where the picture couldn't be read
     lenses: list = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Part:
+    """One video of a recording, for check_details.py."""
+
+    name: str
+    found: Measured
+    clock_part: bool  # see judge()
+    before: int | None
 
 
 def need_ffmpeg() -> None:
@@ -96,6 +115,27 @@ def _read(command: list, take: Callable, stopped: Callable) -> str:
         return errors.read().decode("utf-8", "replace")
 
 
+def _holes(times: list) -> list:
+    """(at, seconds) where sound is missing. times: of its packets, which are all equally long."""
+    if len(times) < 3:
+        return []
+    far = min(100, len(times) - 1)  # over many packets, because single ones arrive unsteadily
+    step = statistics.median(b - a for a, b in zip(times, times[far:])) / far
+    if step <= 0:
+        return []
+    late = [at - times[0] - n * step for n, at in enumerate(times)]
+    window, some, n = max(1, round(_HOLE_SPREAD_S / step)), [], 0
+    while n < len(late) - 1:
+        if late[min(n + window, len(late) - 1)] - late[n] <= _HOLE_S:
+            n += 1
+            continue
+        start = next(k for k in range(n + 1, len(late)) if late[k] - late[n] > _HOLE_S / 2)
+        end = min(start + window, len(late) - 1)
+        some.append((times[start - 1] - times[0], late[end] - late[n]))
+        n = end
+    return some
+
+
 def measure(video: Path, said: Callable = lambda part: None, stopped: Callable = lambda: False) -> Measured:
     """said() gets the fraction done. Reads every picture, so this takes about 1/25 of the video's length."""
     found = Measured()
@@ -117,10 +157,15 @@ def measure(video: Path, said: Callable = lambda part: None, stopped: Callable =
     found.pictures, found.seconds = len(pictures), pictures[-1] - pictures[0]
     steady = [at for at in pictures if at >= pictures[0] + _START_S] if found.seconds > 2 * _START_S else pictures
     found.rate = (len(steady) - 1) / max(0.001, steady[-1] - steady[0])
-    found.longest_gap, at = max((b - a, a) for a, b in zip(pictures, pictures[1:]))
-    found.gap_at = at - pictures[0]
+    normal = 1 / PICTURES_PER_SECOND
+    found.skips = [
+        (a - pictures[0], b - a - normal, n) for n, (a, b) in enumerate(zip(pictures, pictures[1:]), 1) if b - a - normal > _SKIP_S
+    ]
+    skipped = sum(seconds for at, seconds, _ in found.skips if at + pictures[0] >= steady[0])
+    found.thinned_s = max(0.0, steady[-1] - steady[0] - (len(steady) - 1) * normal - skipped)
     if len(sound) > 1:
         found.sound_seconds, found.sound_late = sound[-1] - sound[0], sound[0] - pictures[0]
+        found.holes = [(at + found.sound_late, seconds) for at, seconds in _holes(sound)]
         # volumedetect reports at the level "info"
         command = ["ffmpeg", "-hide_banner", "-nostats", "-i", str(video), "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"]
         for line in _read(command, lambda stream: stream.read(), stopped).splitlines():
@@ -155,8 +200,9 @@ def measure(video: Path, said: Callable = lambda part: None, stopped: Callable =
     return found
 
 
-def judge(found: Measured, clock_part: bool = False) -> list:
-    """clock_part: the clock was corrected at its end, which upsets the times of the pictures and the sound."""
+def judge(found: Measured, clock_part: bool = False, before: int | None = None) -> list:
+    """clock_part: the clock was corrected at its end, which upsets the times of the pictures and the sound.
+    before: pictures in the parts before this one, if that's known."""
     if found.pictures < 2:
         return [Result(BAD, "Picture", "There's no readable picture in this file.")]
     some = [Result(OK, "Length", clock(found.seconds))]
@@ -165,11 +211,12 @@ def judge(found: Measured, clock_part: bool = False) -> list:
     level = OK if off < 0.3 or clock_part else LOOK if off < 1 else BAD
     some.append(Result(level, "Frame rate", f"{found.rate:.1f} pictures per second" + ("" if level == OK else f", should be {PICTURES_PER_SECOND}")))
 
-    where = f"The picture stops for {found.longest_gap:.1f} s at {clock(found.gap_at)}"
-    if found.longest_gap <= 0.25:
-        some.append(Result(OK, "Gaps", "None"))
-    else:
-        some.append(Result(LOOK if found.longest_gap <= 1 else BAD, "Gaps", where + ". That's the longest gap."))
+    gaps = _skips(found.skips, "Gaps", "The picture stops", before)
+    # With a wrong frame rate, that's what is reported.
+    if level == OK and not clock_part and found.thinned_s > max(0.5, found.seconds / 1000):
+        more = f"About {found.thinned_s * PICTURES_PER_SECOND:.0f} single pictures are missing, spread over the recording."
+        gaps = Result(BAD if gaps.level == BAD else LOOK, "Gaps", f"{gaps.detail} {more}" if found.skips else more)
+    some.append(gaps)
 
     if not found.damaged:
         some.append(Result(OK, "Damage", f"All {found.pictures} pictures can be read"))
@@ -179,6 +226,8 @@ def judge(found: Measured, clock_part: bool = False) -> list:
         some.append(Result(level, "Damage", f"The picture is damaged in about {places}. One at the very end is normal if the power was cut."))
 
     some.append(_sound(found, clock_part))
+    if found.sound_seconds is not None and not clock_part:
+        some.append(_skips(found.holes, "Gaps in the sound", "Sound is missing"))
     for lens, name in zip(found.lenses, _LENSES):
         some.append(_lens(lens, f"Picture on the {name}"))
     if len(found.lenses) != 2:
@@ -187,6 +236,37 @@ def judge(found: Measured, clock_part: bool = False) -> list:
         darker = _LENSES[found.lenses[0].brightness > found.lenses[1].brightness]
         some.append(Result(LOOK, "Lenses", f"The {darker} picture is much darker than the other one. Is it darker there, or is something in front of the lens?"))
     return some
+
+
+def _skips(skips: list, what: str, happens: str, before: int | None = None) -> Result:
+    """skips: (at, seconds, ...). How many, how long in all, and where the noticeable ones are.
+
+    before: pictures in the parts before this one. Stitching puts all pictures one after the other without
+    the pauses, so the times in the stitched video are different ones.
+    """
+    if not skips:
+        return Result(OK, what, "None")
+    total, longest = sum(skip[1] for skip in skips), max(skip[1] for skip in skips)
+    level = BAD if longest > 1 or total > 5 else LOOK if longest > NOTICED_S or total > 1 else OK
+
+    def place(skip: tuple) -> str:
+        at, seconds = skip[:2]
+        text = f"{_short(seconds)} s at {clock(at)}"
+        stitched = clock((before + skip[2]) / PICTURES_PER_SECOND) if before is not None else clock(at)
+        return text if stitched == clock(at) else f"{text} ({stitched} when stitched)"
+
+    if len(skips) == 1:
+        text = f"{happens} once, for {place(skips[0])}."
+    else:
+        noticed = sum(1 for skip in skips if skip[1] > NOTICED_S)
+        shown = sorted(sorted(skips, key=lambda skip: -skip[1])[: min(_SHOWN, max(3, noticed))])
+        which = "" if len(shown) == len(skips) else f"The {len(shown)} longest: "
+        text = f"{happens} {len(skips)} times, {_short(total)} s in all. {which}{', '.join(map(place, shown))}."
+    return Result(level, what, text + (" That's hardly noticeable." if level == OK else ""))
+
+
+def _short(seconds: float) -> str:
+    return f"{seconds:.1f}" if seconds >= 0.1 else f"{seconds:.2f}"
 
 
 def _sound(found: Measured, clock_part: bool) -> Result:
@@ -235,12 +315,14 @@ def _parts(names: list, lengths: dict) -> list:
     return [Result(LOOK, "Parts", f"{len(names)}, so the recording was interrupted. A few seconds are missing between them.")]
 
 
-def recording(game, said: Callable, stopped: Callable, picture: Path | None = None, flip: bool = False) -> list:
-    """Check all videos of a game. said(fraction, text)"""
+def recording(
+    game, said: Callable, stopped: Callable, picture: Path | None = None, flip: bool = False, parts: list | None = None
+) -> list:
+    """Check all videos of a game. said(fraction, text). parts gets a Part for each."""
     need_ffmpeg()
     some = []
     here = [name for name in game.videos if name not in game.missing]
-    lengths = {}
+    lengths, pictures = {}, 0
     sizes = [max(1, (game.folder / name).stat().st_size) for name in here]
     for number, name in enumerate(here):
         text = f"Checking part {number + 1} of {len(here)}" if len(here) > 1 else "Checking the recording"
@@ -250,8 +332,13 @@ def recording(game, said: Callable, stopped: Callable, picture: Path | None = No
             game.folder / name, lambda part: said((before + part * sizes[number]) / sum(sizes), f"{text}: {part:.0%}"), stopped
         )
         lengths[name] = found.seconds
-        for result in judge(found, _is_clock_part(game.videos, name, found.seconds)):
+        # Without all parts there's no stitching, and no telling where in it this would be.
+        part = Part(name, found, _is_clock_part(game.videos, name, found.seconds), None if game.missing else pictures)
+        if parts is not None:
+            parts.append(part)
+        for result in judge(found, part.clock_part, part.before):
             some.append(dataclasses.replace(result, what=f"Part {number + 1}: {result.what}") if len(game.videos) > 1 else result)
+        pictures += found.pictures
         if picture and not picture.exists() and found.pictures > 1:
             save_picture(game.folder / name, found.seconds / 2, picture, flip)
     missing = [Result(BAD, "Files", f"Missing: {', '.join(game.missing)}. Copy the game again.")] if game.missing else []

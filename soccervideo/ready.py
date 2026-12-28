@@ -96,7 +96,7 @@ def _drives(drives: list, labels: list) -> list:
     return some
 
 
-def test_recording(camera: Pi, said: Callable, stopped: Callable, picture: Path, flip: bool) -> list:
+def test_recording(camera: Pi, said: Callable, stopped: Callable, picture: Path, flip: bool, parts: list | None = None) -> list:
     """A few seconds straight to this computer: both lenses, frame rate and sound. The video isn't kept."""
     place = Path(tempfile.mkdtemp(prefix="soccervideo-"))
     folder = place / "test"
@@ -111,6 +111,8 @@ def test_recording(camera: Pi, said: Callable, stopped: Callable, picture: Path,
             raise Stopped
         said(-1, "Checking the test recording...")
         found = check.measure(folder / "video.ts", stopped=stopped)
+        if parts is not None:
+            parts.append(check.Part("Test recording", found, False, None))
         some = check.judge(found)
         if "ended early" in text or found.seconds < TEST_S / 2:
             some.insert(0, Result(BAD, "Test recording", text if "ended early" in text else "It's too short."))
@@ -121,7 +123,8 @@ def test_recording(camera: Pi, said: Callable, stopped: Callable, picture: Path,
         shutil.rmtree(place, ignore_errors=True)
 
 
-def ready(camera: Pi, said: Callable, stopped: Callable, picture: Path, flip: bool = False) -> list:
+def ready(camera: Pi, said: Callable, stopped: Callable, picture: Path, flip: bool = False, parts: list | None = None) -> list:
+    """parts: see check.recording()."""
     check.need_ffmpeg()
     said(-1, "Asking the camera...")
     answer = camera.ready()
@@ -132,5 +135,5 @@ def ready(camera: Pi, said: Callable, stopped: Callable, picture: Path, flip: bo
     some = judge(answer, time.time())
     if answer["recorder"]:
         said(-1, "Starting a short test recording...")
-        some += test_recording(camera, said, stopped, picture, flip)
+        some += test_recording(camera, said, stopped, picture, flip, parts)
     return some

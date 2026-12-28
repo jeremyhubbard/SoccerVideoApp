@@ -146,7 +146,10 @@ class Course:
     saved: str = ""  # why stopping went wrong
 
 
-def pull(camera: Pi, storage: Path, say: Callable, stopped: Callable, picture: Path, flip: bool = False) -> list:
+def pull(
+    camera: Pi, storage: Path, say: Callable, stopped: Callable, picture: Path, flip: bool = False, measured: list | None = None
+) -> list:
+    """measured gets a check.Part for each video."""
     check.need_ffmpeg()
     say(-1, "Asking the camera...")
     drives = ready.must_be_ready(camera)["drives"]
@@ -181,7 +184,7 @@ def pull(camera: Pi, storage: Path, say: Callable, stopped: Callable, picture: P
         if course.pulled and not course.back:
             _remind(course, exc)
         raise
-    return judge(course, parts, watch, say, stopped, picture, flip)
+    return judge(course, parts, watch, say, stopped, picture, flip, measured)
 
 
 def _remind(course: Course, exc: BaseException) -> None:
@@ -283,11 +286,16 @@ def _copy(camera: Pi, course: Course, storage: Path, say: Callable, stopped: Cal
     return {file: copy for file, copy in copies.items() if copy.is_file()}
 
 
-def judge(course: Course, parts: dict, watch: _Watch, say: Callable, stopped: Callable, picture: Path, flip: bool) -> list:
+def judge(
+    course: Course, parts: dict, watch: _Watch, say: Callable, stopped: Callable, picture: Path, flip: bool, report: list | None = None
+) -> list:
     measured = {}
     for number, (file, copy) in enumerate(parts.items()):
         say(number / len(parts), "Checking what was recorded")
         measured[file] = check.measure(copy, stopped=stopped)
+        if report is not None:
+            drive = course.main if file == course.first else course.spare
+            report.append(check.Part(f"{copy.name} on {drive}", measured[file], False, None))
     before, after = measured.get(course.first), measured.get(course.second)
     if before and before.pictures > 1 and after:
         course.gap = max(0.0, watch.began[course.second] - watch.began[course.first] - before.seconds)

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from soccervideo import check, drives, endurance, pi, ready, rehearsal, results
+from soccervideo import check, check_details, drives, endurance, pi, ready, rehearsal, results
 from soccervideo.graphs import Graphs
 
 LENGTHS = {"1 minute": 1, "5 minutes": 5, "15 minutes": 15, "1 hour": 60, "Until I click Stop": 0}
@@ -66,6 +66,33 @@ def summary(kind: str, some: list) -> str:
         results.LOOK: f"This recording can be used, but take a look at: {names}.",
         results.BAD: f"Something is wrong with this recording: {names}.",
     }[level]
+
+
+def run_and_save(job, storage: str, kind: str, title: str, test: Callable, samples: list = ()) -> list:
+    """test(job, picture file, parts) returns the results, and adds a check.Part for each video to parts.
+
+    The results are saved, with everything that was measured in the videos as text, which also goes to Details.
+    """
+    stem, parts = results.new_stem(storage, kind), []
+    picture = results.picture_file(storage, stem)
+    try:
+        some = test(job, picture, parts)
+        text = check_details.text(title or _KINDS[kind], parts) if parts else ""
+        results.save(storage, stem, title, some, samples, text)
+    except BaseException:
+        picture.unlink(missing_ok=True)
+        raise
+    if text:
+        job.line.emit(text)
+    return some
+
+
+def check_and_save(job, storage: str, game, flip: bool) -> list:
+    """Check a recording. Its result is then in the list on the Tests tab."""
+    return run_and_save(
+        job, storage, "recording", game.title,
+        lambda job, picture, parts: check.recording(game, job.say, job.stopped, picture, flip, parts),
+    )
 
 
 class PictureBox(QWidget):
@@ -181,7 +208,8 @@ class TestsTab(QWidget):
             ),
             (
                 "Check a recording",
-                "Looks for gaps, damage, missing sound and a covered lens. Takes about 5 minutes for a whole game.",
+                "Looks for gaps, damage, missing sound and a covered lens. Takes about 5 minutes for a whole game. Full "
+                "report then shows every measurement and every skip. Stitching a game does this by itself.",
                 (self.recording, self.check_button),
             ),
             (
@@ -218,6 +246,9 @@ class TestsTab(QWidget):
         self.history.itemSelectionChanged.connect(self.show_report)
         self.said = QLabel()
         self.said.setWordWrap(True)
+        self.report_button = QPushButton("Full report")
+        self.report_button.setToolTip("Everything that was measured in the video, with every skip")
+        self.report_button.clicked.connect(self.open_report)
         self.found = _table(["Result", "What", "Details"], False)
         self.picture = PictureBox()
         self.picture.clicked.connect(self.open_picture)
@@ -227,7 +258,10 @@ class TestsTab(QWidget):
         column.addWidget(self.guide)
         column.addWidget(QLabel("<b>Test results</b>"))
         column.addWidget(self.history, 2)
-        column.addWidget(self.said)
+        row = QHBoxLayout()
+        row.addWidget(self.said, 1)
+        row.addWidget(self.report_button)
+        column.addLayout(row)
         column.addWidget(self.found, 4)
         column.addWidget(self.picture, 3)
         self.graphs = Graphs()
@@ -295,14 +329,21 @@ class TestsTab(QWidget):
             self.found.setItem(row, 1, QTableWidgetItem(result.what))
             self.found.setItem(row, 2, QTableWidgetItem(result.detail))
         _fit(self.found)
+        self.report_button.setVisible(bool(report and report.text))
         self.picture.show_file(report.picture if report else None)
         self.graphs.show_samples(report.samples if report else [])
 
     def show_live(self, samples: list) -> None:
         self.said.setText("Endurance test: this is how it's going right now.")
         self.found.setRowCount(0)
+        self.report_button.hide()
         self.picture.show_file(None)
         self.graphs.show_samples(samples)
+
+    def open_report(self) -> None:
+        report = self.report()
+        if report and report.text:
+            self.window_.show_details(report.text)
 
     def open_picture(self) -> None:
         report = self.report()
@@ -312,23 +353,17 @@ class TestsTab(QWidget):
     # -- the tests
 
     def run_test(self, kind: str, title: str, test: Callable, samples: list = ()) -> None:
-        """test(job, picture file) returns the results. They're saved and shown, with the samples it collected."""
+        """See run_and_save(). The results are shown, with the samples it collected."""
         settings = self.window_.settings
         if not settings.storage and not self.window_.choose_storage():
             return
         storage = settings.storage
 
         def work(job) -> str:
-            stem = results.new_stem(storage, kind)
-            picture = results.picture_file(storage, stem)
             try:
-                some = test(job, picture)
-                results.save(storage, stem, title, some, samples)
-            except BaseException as exc:
-                picture.unlink(missing_ok=True)
-                if isinstance(exc, pi.Stopped):
-                    raise pi.PiError("Stopped.") from None
-                raise
+                some = run_and_save(job, storage, kind, title, test, samples)
+            except pi.Stopped:
+                raise pi.PiError("Stopped.") from None
             text = summary(kind, some)
             return text + _NEXT if kind == "ready" and results.worst(some) != results.BAD else text
 
@@ -336,7 +371,11 @@ class TestsTab(QWidget):
 
     def check_recording(self) -> None:
         game, flip = self.games[self.recording.currentIndex()], self.window_.settings.flip
-        self.run_test("recording", game.title, lambda job, picture: check.recording(game, job.say, job.stopped, picture, flip))
+
+        def test(job, picture: Path, parts: list) -> list:
+            return check.recording(game, job.say, job.stopped, picture, flip, parts)
+
+        self.run_test("recording", game.title, test)
 
     def camera(self) -> pi.Pi | None:
         try:
@@ -348,7 +387,7 @@ class TestsTab(QWidget):
     def check_ready(self) -> None:
         camera, flip = self.camera(), self.window_.settings.flip
         if camera:
-            self.run_test("ready", "", lambda job, picture: ready.ready(camera, job.say, job.stopped, picture, flip))
+            self.run_test("ready", "", lambda job, picture, parts: ready.ready(camera, job.say, job.stopped, picture, flip, parts))
 
     def rehearse(self) -> None:
         camera, settings = self.camera(), self.window_.settings
@@ -361,8 +400,8 @@ class TestsTab(QWidget):
         if QMessageBox.question(self, "Field rehearsal", question) != QMessageBox.Yes:
             return
 
-        def test(job, picture: Path) -> list:
-            return rehearsal.rehearse(camera, Path(settings.storage), job.say, job.stopped, picture, settings.flip)
+        def test(job, picture: Path, parts: list) -> list:
+            return rehearsal.rehearse(camera, Path(settings.storage), job.say, job.stopped, picture, settings.flip, parts)
 
         self.run_test("rehearsal", "", test)
         self.guide_the_user()
@@ -387,7 +426,7 @@ class TestsTab(QWidget):
             return
         samples: list = []
 
-        def test(job, picture: Path) -> list:
+        def test(job, picture: Path, parts: list) -> list:
             return endurance.run(
                 camera, ENDURANCE[length], samples, job.say, job.stopped, lambda: self.sampled.emit(list(samples))
             )
@@ -397,7 +436,7 @@ class TestsTab(QWidget):
     def measure_speed(self) -> None:
         camera = self.camera()
         if camera:
-            self.run_test("speed", "", lambda job, picture: drives.speed(camera, job.say, job.stopped))
+            self.run_test("speed", "", lambda job, picture, parts: drives.speed(camera, job.say, job.stopped))
 
     def pull_drive(self) -> None:
         camera, settings = self.camera(), self.window_.settings
@@ -415,8 +454,8 @@ class TestsTab(QWidget):
         if box.clickedButton() is not start:
             return
 
-        def test(job, picture: Path) -> list:
-            return drives.pull(camera, Path(settings.storage), job.say, job.stopped, picture, settings.flip)
+        def test(job, picture: Path, parts: list) -> list:
+            return drives.pull(camera, Path(settings.storage), job.say, job.stopped, picture, settings.flip, parts)
 
         self.run_test("backup", "", test)
         self.guide_the_user()
