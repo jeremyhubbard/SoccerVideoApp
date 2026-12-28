@@ -761,7 +761,7 @@ class EnduranceTest(unittest.TestCase):
         for change, expected in (
             (at(40, temperature=77.0), {"Processor": "look"}),
             (at(40, temperature=81.0), {"Processor": "bad"}),
-            (at(40, camera_temperature=79.0), {"Lenses": "look"}),
+            (at(40, camera_temperature=80.0), {}),  # not a reliable value, so no warning
             (at(1, camera_temperature=None, temperature=None, throttled=None), {}),
             (at(10, 20, throttled="0x10001"), {"Power": "bad"}),
             (at(1, throttled="0x50000"), {"Power": "look"}),

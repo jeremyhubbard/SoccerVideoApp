@@ -20,7 +20,6 @@ EVERY_S = 15
 _LOST_S = 600  # give up after no answer for this long
 _START_S = 5  # the first pictures arrive in a bunch, so they don't count for the frame rate
 TOO_HOT = 80  # °C, the processor. The camera pauses recording then.
-_LENSES_HOT = 75  # °C, what the lenses' sensor is made for
 _HOLDS_S = 90  # of video fit in the camera's memory while a drive pauses
 _PROBLEMS = {
     "no_drive": "there was no drive it could record to",
@@ -177,15 +176,13 @@ def judge(course: Course) -> list:
         tail = "" if level == OK else f". The camera can hold {_HOLDS_S} s, after that video is lost. Try a faster drive."
         some.append(Result(level, "Drive", f"At most {longest:.1f} s behind{_at(waiting)}{tail}"))
 
-    for key, what, good, bad, tail in (
-        ("processor", "Processor", TOO_HOT - 5, TOO_HOT, f". At {TOO_HOT} °C the camera pauses recording."),
-        ("lenses", "Lenses", _LENSES_HOT, 1000, f". They're made for up to {_LENSES_HOT} °C. More cooling would help."),
-    ):
-        hottest = extreme(course.samples, key)
-        if hottest:
-            value = hottest[key]
-            level = OK if value < good else LOOK if value < bad else BAD
-            some.append(Result(level, what, f"At most {value:.0f} °C{_at(hottest)}{'' if level == OK else tail}"))
+    # Not the lenses: their value isn't reliable, and never goes above 80 (see stereorec/TODO.md).
+    hottest = extreme(course.samples, "processor")
+    if hottest:
+        value = hottest["processor"]
+        level = OK if value < TOO_HOT - 5 else LOOK if value < TOO_HOT else BAD
+        tail = "" if level == OK else f". At {TOO_HOT} °C the camera pauses recording."
+        some.append(Result(level, "Processor", f"At most {value:.0f} °C{_at(hottest)}{tail}"))
 
     if course.flags & 0x1:
         some.append(Result(BAD, "Power", "The voltage was too low during the test. Use another power supply, power bank or cable."))
