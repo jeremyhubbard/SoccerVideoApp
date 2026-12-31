@@ -21,7 +21,7 @@ NAMES = {
     "ERROR": ("Error", 1),
     "UPDATING": ("Updating", 1),
     "TEMP_WARNING": ("Getting hot", 2),
-    "TEMP_DANGER": ("Too hot, recording paused", 2),
+    "TEMP_DANGER": ("Too hot, recording paused", 1),
 }
 _ALIKE = 5.0
 _SETTLE_MS = 250  # while the mouse is moving, not every color in between is sent

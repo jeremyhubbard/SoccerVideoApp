@@ -99,7 +99,7 @@ Also in the **Camera...** window:
 * **Check camera:** whether it's recording, its software version, temperature, and free space.
 * **Update now:** installs the newest version from GitHub right away. Otherwise the camera looks for
   one every 5 minutes. It says so if there's nothing newer.
-* **More, LED colors...:** choose a color for every state, error and temperature warning. The camera's LED shows
+* **More, LED colors...:** choose a color for every state, for errors and for when it's hot or too hot. The camera's LEDs show
   each color while you choose it, because it looks different there than on a screen. **Save on the camera**
   changes them for good, without a restart; **Undo changes** goes back to how they were when you opened the window.
   The camera keeps the previous settings as `config.json.old`. Doesn't work while it's recording.

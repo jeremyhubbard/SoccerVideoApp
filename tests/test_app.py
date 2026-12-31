@@ -428,10 +428,10 @@ class CopyTest(Folder):
             util._fsync_dir = lambda path: None
         """)
         answer = self.camera.colors()
-        self.assertEqual((answer["enabled"], answer["leds"], answer["colors"]["RECORDING"]), (True, 2, [255, 0, 0]))
+        self.assertEqual((answer["enabled"], answer["leds"], answer["colors"]["RECORDING"]), (True, 3, [255, 0, 0]))
         self.camera.show_color("RECORDING_BACKUP", (255, 0, 1))
         shown = next(self.dir.rglob("led_show"))
-        self.assertEqual(json.loads(shown.read_text())[:4], [0, 255, 0, 1])
+        self.assertEqual(json.loads(shown.read_text())[:3], [255, 0, 1])
         self.camera.end_show_color()
         self.assertFalse(shown.exists())
         self.camera.set_colors({"RECORDING_BACKUP": (255, 0, 1), "UPDATING": (0, 9, 9)})
@@ -1313,10 +1313,10 @@ class WindowTest(Folder):
     def colors_dialog(self, **answer):
         colors = {
             "BOOTING": [0, 0, 255], "IDLE": [0, 255, 0], "RECORDING": [255, 0, 0], "RECORDING_BACKUP": [255, 0, 1],
-            "RECOVERING": [255, 255, 0], "ERROR": [255, 0, 255], "UPDATING": [0, 60, 60], "TEMP_WARNING": [60, 40, 0], "TEMP_DANGER": [60, 0, 0],
+            "RECOVERING": [255, 255, 0], "ERROR": [255, 0, 255], "UPDATING": [0, 60, 60], "TEMP_WARNING": [60, 40, 0], "TEMP_DANGER": [60, 40, 0],
         }
         self.camera = mock.Mock(**{f"{name}.return_value": None for name in ("show_color", "end_show_color", "set_colors")})
-        dialog = ColorsDialog(self.camera, {"enabled": True, "leds": 2, "colors": colors, **answer})
+        dialog = ColorsDialog(self.camera, {"enabled": True, "leds": 3, "colors": colors, **answer})
         dialog.show()
         self.addCleanup(dialog.deleteLater)
         return dialog
@@ -1389,7 +1389,7 @@ class WindowTest(Folder):
         dialog.reject()
         self.assertFalse(dialog.isVisible())
         dialog = self.colors_dialog(enabled=False, leds=1)
-        self.assertEqual(dialog.list.count(), 7)
+        self.assertEqual(dialog.list.count(), 8)
         dialog.picker.setCurrentColor(QColor(1, 2, 3))
         dialog._settle.timeout.emit()
         self.camera.show_color.assert_not_called()
