@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 build/
 dist/
+# Copies of the private keys that sign the camera's releases. Never put them in Git.
+/release_keys/
+stereorec_release_*
 # Model files: large, and downloaded separately.
 *.pt
 *.pth

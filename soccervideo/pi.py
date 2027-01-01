@@ -176,7 +176,7 @@ class Pi:
         answer = self._ask("update", timeout=1300)
         if answer.get("updated"):
             return f"The camera is updated to {version(answer)}."
-        return f"The camera already has the newest version on GitHub: {version(answer)}."
+        return f"The camera already has the newest version: {version(answer)}."
 
     def restart(self) -> None:
         self._ask("restart", timeout=30)

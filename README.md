@@ -97,7 +97,7 @@ Everything is in the folder `Tests` inside the storage folder. The pictures show
 Also in the **Camera...** window:
 
 * **Check camera:** whether it's recording, its software version, temperature, and free space.
-* **Update now:** installs the newest version from GitHub right away. Otherwise the camera looks for
+* **Update now:** installs the newest signed release right away. Otherwise the camera looks for
   one every 5 minutes. It says so if there's nothing newer.
 * **More, LED colors...:** choose a color for every state, for errors and for when it's hot or too hot. The camera's LEDs show
   each color while you choose it, because it looks different there than on a screen. **Save on the camera**
