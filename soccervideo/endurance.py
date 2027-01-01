@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import sys
 import time
 from typing import Callable
 
@@ -59,8 +58,7 @@ def run(camera: Pi, minutes: int, samples: list, say: Callable, stopped: Callabl
     camera.start_recording()
     course = Course(minutes * 60, samples)
     try:
-        with _awake():
-            _watch(camera, course, say, stopped, show)
+        _watch(camera, course, say, stopped, show)
     except BaseException:
         with contextlib.suppress(PiError):
             camera.stop_recording()
@@ -200,19 +198,3 @@ def judge(course: Course) -> list:
 
 def _at(sample: dict) -> str:
     return f", after {sample['t'] / 60:.0f} min"
-
-
-@contextlib.contextmanager
-def _awake():
-    """Keep the computer from going to sleep. The screen may. Only Windows; elsewhere the user has to."""
-    if sys.platform != "win32":
-        yield
-        return
-    import ctypes
-
-    continuous, system_required = 0x80000000, 0x1
-    ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous | system_required))
-    try:
-        yield
-    finally:
-        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous))

@@ -15,6 +15,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from PySide6.QtCore import QFile
+
 TESTS = "Tests"
 
 # What can be measured, all by the same calculation. Balls won, lost and shot are clicked instead: see ball_screen.py.
@@ -45,6 +47,22 @@ class Game:
     @property
     def stitched(self) -> Path:
         return self.folder / f"{self.session}_stitched.mp4"
+
+    @property
+    def unfinished(self) -> Path:
+        """What stitching writes to. Its finished parts are next to it until the video is complete."""
+        return self.folder / f"{self.session}_stitched_unfinished.mp4"
+
+    @property
+    def stitched_part(self) -> float | None:
+        """How much was stitched (0 to 1) before it was stopped. None if no stitching was stopped."""
+        parts = self.folder / f"{self.unfinished.name}.chunks"
+        try:
+            whole = json.loads((parts / "manifest.json").read_text(encoding="utf-8"))
+            done = sum(int(file.read_text()) for file in parts.glob("*.done"))
+            return min(1.0, done / (whole["end"] - whole["start"]))
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
+            return None
 
     @property
     def metrics(self) -> Path:
@@ -97,6 +115,14 @@ class Game:
     def status(self) -> str:
         if self.missing:
             return f"{len(self.missing)} video file(s) missing"
+        part = self.stitched_part
+        if part is None:
+            return self._finished
+        stopped = f"stopped at {int(part * 100)}%"
+        return f"{self._finished}, stitching again {stopped}" if self.stitched.is_file() else f"Stitching {stopped}"
+
+    @property
+    def _finished(self) -> str:
         if (self.metrics / "final.txt").is_file():
             return "Measured"
         if (self.metrics / "game.txt").is_file():
@@ -126,6 +152,17 @@ def rename(game: Game, name: str) -> None:
     """Only what it's called here. The files keep their names: the measuring scripts remember them."""
     file = game.folder / "state.json"
     write_state(game.folder, {**json.loads(file.read_text(encoding="utf-8")), "name": " ".join(name.split())})
+
+
+def size_of(path: Path) -> int:
+    """Bytes in this file, or in everything inside this folder."""
+    files = path.rglob("*") if path.is_dir() else [path]
+    return sum(file.stat().st_size for file in files if file.is_file())
+
+
+def recycle(path: Path) -> bool:
+    """Move a file or a whole folder to the recycle bin. False if that didn't work."""
+    return bool(QFile.moveToTrash(str(path)))
 
 
 def write_state(folder: Path, state: dict) -> None:

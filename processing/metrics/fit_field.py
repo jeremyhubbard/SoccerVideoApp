@@ -1,6 +1,6 @@
 """Work out where every spot of the picture is on the field, from its painted lines.
 
-    .venv\\Scripts\\python fit_field.py clip1 --stitch ..\\VideoEditingScripts\\config_video3_homography.json
+    .venv\\Scripts\\python fit_field.py clip1 --stitch ..\\..\\calibrations\\NAME.json
 
 Needs clip1/empty_field.png (the picture without players) and clip1/lines.json (rough outlines of
 the painted lines, and what's known about them). Positions are in yards: x along the field from
@@ -14,10 +14,15 @@ same model, so they share their strength and bend. For another field filmed with
 
 import argparse
 import json
+import os
+import sys
 
 import cv2
 import numpy as np
 from scipy.optimize import least_squares
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stitching"))
+from panorama import Panorama, from_eye  # noqa: E402
 
 # Middle of each eye in its half of the picture, for recordings made before 2026-12-22 (the eyes
 # are 1014 columns wide, cut off at 1920, stretched to twice the width and turned upside down).
@@ -25,7 +30,40 @@ EYE_CENTERS = ((905.0, 539.5), (797.0, 539.5))
 SCORE = {"blue": lambda b, g, r: b - g, "yellow": lambda b, g, r: r - b, "white": lambda b, g, r: np.minimum(r, b)}
 
 
+def open_stitch(path):
+    """What a calibration says about the stitched picture: PanoramaStitch, or Stitch for games stitched before 2027."""
+    with open(path, encoding="utf-8") as f:
+        c = json.load(f)
+    return PanoramaStitch(c["panorama"]) if c.get("panorama") else Stitch(path)
+
+
+class PanoramaStitch:
+    """Calibrations with the lens correction. They know the lens and how the eyes are turned to each other,
+    so these don't come from an earlier game, and it doesn't matter which kind of recording that was."""
+
+    layout = "panorama"
+
+    def __init__(self, data):
+        self.panorama = p = Panorama(data)
+        self.centers, self.lens = np.array(p.centers), np.array(p.lens)
+        self.between = p.turns[1] @ p.turns[0].T
+        # directions on the field (x to the right, y away from the camera, z up) -> each eye's, if it looks along y
+        self.facing = [t @ np.array([[1.0, 0, 0], [0, 0, -1], [0, 1, 0]]) for t in p.turns]
+        self.joint = np.array([[p.join, y] for y in np.arange(330, p.height, 45)], float)
+
+    def to_eyes(self, points, force=None):
+        """(which eye, position in its picture) of points in the stitched picture."""
+        eye = points[:, 0] >= self.panorama.join
+        if force is not None:
+            eye = np.full(len(points), bool(force))
+        spots = [np.stack(self.panorama.spots(points[:, 0], points[:, 1], e)[:2], 1) for e in (0, 1)]
+        return eye.astype(int), np.where(eye[:, None], spots[1], spots[0])
+
+
 class Stitch:
+    layout, lens, between = "cut", None, None  # not in these calibrations
+    centers = np.array(EYE_CENTERS)
+
     def __init__(self, path):
         c = json.load(open(path, encoding="utf-8"))
         assert not c["fisheye_enabled"] and not any((c.get("lens") or {}).get(k) for k in ("k1", "k2"))
@@ -74,6 +112,14 @@ def turn(yaw, pitch, roll):
     cy, sy, cp, sp, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(pitch), np.sin(pitch), np.cos(roll), np.sin(roll)
     right, ahead, up = np.array([cy, -sy, 0]), np.array([sy * cp, cy * cp, sp]), np.array([-sy * sp, -cy * sp, cp])
     return np.stack([cr * right + sr * up, sr * right - cr * up, ahead])
+
+
+def angles_of(facing):
+    """yaw, pitch and roll of a 3x3 rotation: the opposite of turn()."""
+    ahead = facing[2]
+    yaw, pitch = np.arctan2(ahead[0], ahead[1]), np.arcsin(ahead[2])
+    straight = turn(yaw, pitch, 0)
+    return np.array([yaw, pitch, np.arctan2(-facing[0] @ straight[1], facing[0] @ straight[0])])
 
 
 def facing(angles):
@@ -134,7 +180,9 @@ def main():
     ap.add_argument("--camera", help="folder with the map.npz of a field that was filmed with the same camera")
     args = ap.parse_args()
     old = np.load(args.camera + "/map.npz") if args.camera else None
-    folder, stitch = args.folder, Stitch(args.stitch)
+    folder, stitch = args.folder, open_stitch(args.stitch)
+    if stitch.lens is not None:  # the calibration knows the camera
+        old = {"lens": stitch.lens, "centers": stitch.centers, "angles": [angles_of(m) for m in stitch.facing]}
     image = cv2.imread(folder + "/empty_field.png")
     setup = json.load(open(folder + "/lines.json"))
     known = {k: float(v) for k, v in (item.split("=") for item in args.known.split(","))}
@@ -146,15 +194,18 @@ def main():
     corners = [(c, *stitch.to_eyes(np.array([c["pixel"]], float))) for c in setup["corners"]]
 
     # Where the two pictures meet, both eyes see the same grass.
-    rows = np.arange(330, image.shape[0], 45)
-    joint = np.stack([stitch.seam[rows + stitch.crop[1]] - stitch.crop[0], rows], 1).astype(float)
+    if stitch.lens is not None:
+        joint = stitch.joint
+    else:
+        rows = np.arange(330, image.shape[0], 45)
+        joint = np.stack([stitch.seam[rows + stitch.crop[1]] - stitch.crop[0], rows], 1).astype(float)
     joint = [stitch.to_eyes(joint, e)[1] for e in (0, 1)]
 
     def level(rule, value):
         return eval(rule, {"__builtins__": {}}, value) if isinstance(rule, str) else rule
 
     def unpack(p):
-        centers = np.array(EYE_CENTERS) + p[13:17].reshape(2, 2) * 100
+        centers = stitch.centers + p[13:17].reshape(2, 2) * 100
         return p[:3], (p[3:6], p[6:9]), p[9:13], centers, dict(known, **dict(zip(free, p[17:])))
 
     def errors(p, detail=False):
@@ -195,7 +246,7 @@ def main():
     best, starts = None, ((5.0, 0.4), (7.0, 0.55))
     if old is not None:
         between = facing(old["angles"][1]) @ facing(old["angles"][0]).T
-        moved = (old["centers"] - EYE_CENTERS).ravel() / 100
+        moved = (old["centers"] - stitch.centers).ravel() / 100
         starts = ((4.0, 0),)
     for up, wide in starts:
         start = np.array([setup["guess"]["length"] / 2, -3, up, -wide, -0.3, 0, wide, -0.3, 0, 1.2, 0.9, 0, 0, 0, 0, 0, 0, *free.values()])
@@ -220,7 +271,7 @@ def main():
     value.setdefault("width", 60.0)  # no line at the far side: say it with --known
     ground = ground.reshape(height, width, 2).astype(np.float32)
     np.savez_compressed(folder + "/map.npz", ground=ground, place=place, angles=np.array(angles), lens=lens,
-                        centers=centers, sizes=json.dumps(value), stitch=args.stitch)
+                        centers=centers, sizes=json.dumps(value), stitch=args.stitch, layout=stitch.layout)
     draw(folder, image, ground, value)
 
 

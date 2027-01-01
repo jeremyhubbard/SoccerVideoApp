@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import os
 import signal
 import subprocess
@@ -42,7 +43,8 @@ class Job(QThread):
 
     def run(self) -> None:
         try:
-            text = self._work(self)
+            with awake():
+                text = self._work(self)
         except Stopped:
             self.ended.emit(False, "Stopped. Starting again continues where it left off.")
         except (PiError, steps.NotReady) as exc:
@@ -84,6 +86,22 @@ class Job(QThread):
             raise steps.NotReady(f"{step.title} didn't work: " + (" ".join(last) or f"error {code}"))
         if step.made:
             step.made[0].replace(step.made[1])
+
+
+@contextlib.contextmanager
+def awake():
+    """Keep the computer from going to sleep by itself. The screen may. Only Windows; elsewhere the user has to."""
+    if sys.platform != "win32":
+        yield
+        return
+    import ctypes
+
+    continuous, system_required = 0x80000000, 0x1  # counts for this thread only
+    ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous | system_required))
+    try:
+        yield
+    finally:
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(continuous))
 
 
 def end(process: subprocess.Popen | None) -> None:

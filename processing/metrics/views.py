@@ -1,6 +1,6 @@
 """Did somebody bump the camera? Finds the moments and measures the field again for every position.
 
-    .venv\\Scripts\\python views.py VIDEO game2 --known clip1 --stitch ..\\VideoEditingScripts\\config_video3_homography.json --from 13:00 --to 58:00
+    .venv\\Scripts\\python views.py VIDEO game2 --known clip1 --stitch ..\\..\\calibrations\\NAME.json --from 13:00 --to 58:00
     .venv\\Scripts\\python views.py VIDEO game2 --check
 
 Needs game2/empty_field.png and game2/corners.json (see locate_field.py). For every position of the

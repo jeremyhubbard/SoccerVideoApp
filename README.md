@@ -144,15 +144,54 @@ remembers both.
 **Rename...** gives a game a name, such as the opponent's. It's shown in the app, next to the date. The
 files and folders keep their names, because the measuring scripts remember where they are.
 
+## Right-click on a game
+
+Right-click on a game for a menu: play, stitch, check the recording, rename, open its folder, or delete. Select several games first to stitch or delete them together.
+
+If stitching was stopped, the status says how far it got. **Start** (or **Stitch again...** if there's an older stitched
+video) goes on from there.
+
+**Stitch again...** is for games that are stitched already, for example before the lens correction. The old
+video is replaced once the new one is complete, so don't have it open then. Field marks, measurements and ball
+positions aren't changed, and don't fit the new video: mark the field again.
+
+**Calibrate by hand...** is only needed if stitching says that it couldn't calibrate the game, or if posts lean in the
+stitched video. Choose a moment, look at the preview, then stitch.
+
+**Delete the stitched video...** keeps the recording and the measurements. **Delete the game...** removes its whole
+folder from this computer, but nothing from the camera. Both ask first, and move the files to the recycle bin.
+Videos that are too large for the recycle bin may be deleted for good.
+
 ## Process a game
+
+While the app is working, Windows doesn't put the computer to sleep by itself. The screen may still turn off. Closing the lid or
+choosing Sleep still works.
+
+Your options are kept in `options.json`, one file per user account: `%APPDATA%\SoccerVideoApp` on Windows. The app makes it on the
+first run, and saves your choices there when it closes. **Open the options file** on the **Advanced options** tab shows
+it. What you change in the file counts from the next start. To give somebody the same options, copy it to their folder.
+Where the games are and how to reach the camera is in `settings.json` next to it.
 
 Select one or more games, tick what you want, and click **Start**. Steps that are done aren't
 repeated, and after **Stop** it goes on where it left off.
 
-* **Stitching** needs a calibration that fits the recording. Make one with **New calibration...**
-  after the lenses were moved. The two that came with the app are for recordings from before
-  2026-12-22. After stitching, the recording is checked, like with **Check a recording**. The result is on
+* **Stitching** first calibrates each game by itself: it works out from nine moments of the recording how the two
+  pictures fit together, and what's upright. It also straightens what the wide-angle lenses bend: posts and people stand
+  upright up to the edges.
+  People are kept from jumping where the two pictures meet (**Clean up the seam**, on the **Advanced options** tab, is
+  on unless you turn it off). With it, stitching takes about
+  a quarter as long as the game (NVIDIA RTX 5070). 
+  **Remove Edge Distortion (Odd Video Outline)**, on the same tab, keeps people and lines in their natural shape up to the sides, which gives the
+  video black, curved edges. Without it, the video is a full rectangle: the sides are enlarged to fill it, so long lines
+  bend more, and people at the sides look larger. They stand upright either way, and measuring is just as exact.
+  The choice counts for the games you stitch next. Changing it, or **Clean up the seam**, for a game that was stopped partway
+  starts its stitching over. After stitching, the recording is checked, like with **Check a recording**. The result is on
   the **Tests** tab. Whatever it finds, the stitched video stays and measuring goes on.
+
+  **Is the computer not fully busy?** Right-click on the game and choose **Stitching speed**. It opens
+  `stitching_notes.txt` from the game's folder: how busy the processor, the graphics card, memory and disks were, how long each part of
+  the work took, and what the rest was waiting for. The same notes appear in the details during stitching (lines with
+  `[speed]`), about every 1800 frames.
 * **Measuring** needs a stitched video, and two things from you:
   1. **Mark the field...** Click 4 to 6 line corners in a picture of the empty field. The app shows which
      ones, measures the field (about 2 minutes), and asks if the result fits.
@@ -171,8 +210,8 @@ repeated, and after **Stop** it goes on where it left off.
   Once the field is marked too, it shows everything on a drawing of the field, and counts it for our own third, the
   middle and the front third. A goal also counts as a shot. Every click is saved at once in `metrics/ball.json`.
 
-  Marking works on the fields in `fields/`, for recordings from before 2026-12-22. The picture has changed
-  since then, so each field has to be measured once with a new recording.
+  Marking works on the fields in `fields/`, in games stitched since 2026-12-31. For earlier ones, use
+  **Stitch again...** first.
 
 ## Where things are
 
@@ -180,7 +219,6 @@ repeated, and after **Stop** it goes on where it left off.
 |---|---|
 | `soccervideo/` | the app |
 | `processing/stitching/`, `processing/metrics/` | the scripts that do the work, with their own Python environment. Speed, quality settings and tests: [processing/README.md](processing/README.md) |
-| `calibrations/` | how the two pictures fit together |
 | `fields/` | the fields that were measured, and the spots to click |
 | `tests/` | `.venv\Scripts\python -m unittest discover tests` |
 | `stereorec/` | the camera's software, for the copying tests. A Git submodule: its own project, [stereorec](https://github.com/jeremyhubbard/stereorec), at a fixed version |

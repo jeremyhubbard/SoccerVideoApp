@@ -74,6 +74,9 @@ import time
 import cv2
 import numpy as np
 
+import panorama
+from speed import Speed
+
 DEFAULT_FISHEYE = dict(
     fx_scale=0.7,   # focal length as a fraction of half-frame width; smaller = more aggressive dewarp
     fy_scale=0.7,
@@ -109,6 +112,8 @@ class Config:
                                      # (fixes leftover lens distortion a homography cannot model)
         self.layout = "cut"         # where the two eyes meet in the recording, see detect_layout().
                                      # Configs saved before this existed are all for "cut" recordings.
+        self.panorama = None        # the lens correction, see panorama.py. Replaces everything above
+                                     # except half_size and layout.
         self.seam = None            # list of length canvas_h: x-coordinate (canvas coords) of the
                                      # low-difference cut line through the overlap, per row
         if path and os.path.exists(path):
@@ -135,6 +140,7 @@ class Config:
         self.crop = d.get("crop")
         self.crop_full = d.get("crop_full")
         self.layout = d.get("layout", "cut")
+        self.panorama = d.get("panorama")
 
     def save(self, path):
         d = dict(
@@ -156,6 +162,7 @@ class Config:
             crop=self.crop,
             crop_full=self.crop_full,
             layout=self.layout,
+            panorama=self.panorama,
         )
         with open(path, "w") as f:
             json.dump(d, f, indent=2)
@@ -482,7 +489,91 @@ def cmd_undistort_preview(args):
 # --------------------------------------------------------------------------
 # cmd: align (automatic)
 # --------------------------------------------------------------------------
+def _three_frames(video, seconds):
+    """Three pictures, one second apart. Fewer or none if they can't be read."""
+    cap, frames = cv2.VideoCapture(video), []
+    if seconds:
+        cap.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000.0)
+    for i in range(61):
+        ok, frame = cap.read() if i % 30 == 0 else (cap.grab(), None)
+        if not ok:
+            break
+        if i % 30 == 0:
+            frames.append(frame)
+    cap.release()
+    return frames
+
+
+def _calibrate_by_itself(video, layout, moments=9):
+    """Calibrates at several moments all through the recording, and takes what most of them agree on."""
+    from concurrent.futures import ThreadPoolExecutor
+    cap = cv2.VideoCapture(video)
+    seconds = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    cap.release()
+
+    def at(moment):
+        said = []
+        try:
+            frames = _three_frames(video, moment)
+            data = panorama.calibrate(frames, layout, said.append) if frames else None
+        except ValueError as ex:
+            data, said = None, [f"[align] {ex}"]
+        return data, said or ["[align] no picture could be read"]
+
+    found = []
+    with ThreadPoolExecutor(3) as pool:
+        times = [seconds * (i + 0.5) / moments for i in range(moments)]
+        for moment, (data, said) in zip(times, pool.map(at, times)):
+            print(f"[align] at {int(moment) // 60}:{int(moment) % 60:02}: {'ok' if data else said[-1].removeprefix('[align] ')}", flush=True)
+            if data:
+                found.append(data)
+    try:
+        return panorama.best_of(found)
+    except ValueError as ex:
+        raise ValueError(f"This recording couldn't be calibrated by itself: {ex}.") from None
+
+
+def _align_panorama(args):
+    """A calibration with the lens correction: see panorama.py."""
+    if args.rotate_halves != 180:
+        sys.exit("--model panorama is for cameras that hang upside down: add --rotate-halves 180")
+    cfg = Config()
+    cfg.fisheye_enabled, cfg.half_size = False, [960, 1080]
+    cfg.layout = detect_layout(args.video)
+    if cfg.layout is None:
+        sys.exit("[align] Can't tell this recording's layout: it's too dark or partly unreadable. Use another recording.")
+    print(f"[layout] {LAYOUT_NAMES[cfg.layout]}")
+    try:
+        if args.auto:
+            cfg.panorama = _calibrate_by_itself(args.video, cfg.layout)
+        else:
+            frames = _three_frames(args.video, args.time)
+            if not frames:
+                sys.exit(f"Could not read a frame at t={args.time}s from {args.video}")
+            cfg.panorama = panorama.calibrate(frames, cfg.layout)
+    except ValueError as ex:
+        sys.exit(f"[align] {ex}")
+    cfg.save(args.config)
+
+
+def cmd_shape(args):
+    """Choose the outline of the picture. Leaves the file alone if nothing changes, so that stitching can go on."""
+    cfg = Config(args.config)
+    if not cfg.panorama:
+        sys.exit("[shape] Only calibrations made with --model panorama can be shaped.")
+    data = {k: v for k, v in cfg.panorama.items() if k != "rectangle"}
+    if args.shape == "rectangle":
+        data["rectangle"] = panorama.rectangle(data)
+    if data != cfg.panorama:
+        cfg.panorama = data
+        cfg.save(args.config)
+    p = panorama.Panorama(data)
+    print(f"[shape] {args.shape}: {p.width}x{p.height}")
+
+
 def cmd_align(args):
+    if args.model == "panorama":
+        return _align_panorama(args)
     cfg = Config(args.config if os.path.exists(args.config) else None)
     if args.no_fisheye:
         cfg.fisheye_enabled = False
@@ -914,7 +1005,7 @@ def detect_layout(video_path, samples=8):
 
 def _check_layout(videos, cfg, config_path):
     """Stop before hours of work if the calibration is for the other recording layout."""
-    if not cfg.transform or cfg.layout not in LAYOUT_COLUMNS:
+    if not (cfg.transform or cfg.panorama) or cfg.layout not in LAYOUT_COLUMNS:
         return
     for video in videos:
         found = detect_layout(video)
@@ -1143,12 +1234,16 @@ class Stitcher:
         return out
 
 
+def make_stitcher(cfg, even_join=True):
+    return panorama.PanoramaStitcher(cfg, even_join) if cfg.panorama else Stitcher(cfg)
+
+
 # --------------------------------------------------------------------------
 # cmd: stitch-preview  (single frame, for sanity-checking before full process)
 # --------------------------------------------------------------------------
 def cmd_stitch_preview(args):
     cfg = Config(args.config)
-    stitcher = Stitcher(cfg)
+    stitcher = make_stitcher(cfg, args.even_join)
     _check_layout([args.video], cfg, args.config)
     frame = grab_frame(args.video, args.time, correct_aspect=cfg.correct_aspect,
                         width=cfg.aspect_width, height=cfg.aspect_height, aspect_ratio=cfg.aspect_ratio,
@@ -1290,7 +1385,7 @@ def _cmd_process_single(args):
     cfg = Config(args.config)
     if args.blend_width is not None:
         cfg.blend_width = args.blend_width
-    stitcher = Stitcher(cfg)
+    stitcher = make_stitcher(cfg, args.even_join)
 
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
@@ -1350,6 +1445,7 @@ def _cmd_process_single(args):
                 except Exception as ex:
                     problem = f"{type(ex).__name__}: {ex}"
             print(f"[process] not using the graphics card to join the pictures: {problem}")
+            args._no_card = f"The graphics card isn't used: {problem}."
         if workers > 1 and (end_frame - start_frame) >= 300:
             cap.release()
             processed = _process_parallel(args, fps, out_w, out_h, start_frame, end_frame,
@@ -1453,13 +1549,13 @@ def _count_video_packets(path):
 def _chunk_worker(job):
     """Stitch frames [s, e) into a video-only temp file (runs in a worker process).
     Returns (idx, part_path or None, frames_written, error or None)."""
-    (idx, video, config, blend_width, s, e, fps, out_w, out_h, codec_args, part_path, cv_threads) = job
+    (idx, video, config, blend_width, s, e, fps, out_w, out_h, codec_args, part_path, cv_threads, even_join) = job
     try:
         cv2.setNumThreads(cv_threads)
         cfg = Config(config)
         if blend_width is not None:
             cfg.blend_width = blend_width
-        stitcher = Stitcher(cfg)
+        stitcher = make_stitcher(cfg, even_join)
         cap = cv2.VideoCapture(video)
         if not cap.isOpened():
             return idx, None, 0, f"could not open {video}"
@@ -1648,6 +1744,15 @@ class _CardStitcher:
         full = places((x + 0.5) / 2 - 0.5, (y + 0.5) / 2 - 0.5, self.w // 2, self.h // 2)
         return places(x, y, self.w, self.h), full, weight
 
+    ahead = 0  # how many batches to start before the first one is finished
+    waited = 0.0  # seconds that finish() waited for the processor
+
+    def start(self, frames):
+        return frames
+
+    def finish(self, started):
+        return self.stitch(started)
+
     def stitch(self, frames):
         """NV12 frames (n, bytes) -> NV12 frames (n, bytes)"""
         torch, w, h, n = self.torch, self.w, self.h, len(frames)
@@ -1675,10 +1780,103 @@ class _CardStitcher:
                                                     padding_mode="border", align_corners=False)
 
 
+class _CardPanorama(_CardStitcher):
+    """Does what PanoramaStitcher does, on the graphics card. Only how far things are apart at the join is
+    worked out on the processor, for several frames at once, while the card goes on with the frames before."""
+
+    def __init__(self, stitcher, frame_w, frame_h, out_w, out_h, bt709):
+        import torch
+        from concurrent.futures import ThreadPoolExecutor
+        self.torch, self.w, self.h, self.out_w, self.out_h = torch, frame_w, frame_h, out_w, out_h
+        self.join = j = stitcher.join
+        view = np.s_[:out_h, :out_w]
+        table = stitcher.table[view]
+        self.layers = [self._layer(table[..., 0], table[..., 1], stitcher.seen[view])]
+        # The colors as in _CardStitcher, and the brightness of each column: (Y, U, V) times a matrix per column
+        back = np.linalg.inv(_yuv_to_rgb(0.299, 0.114))
+        read = _yuv_to_rgb(0.2126, 0.0722) if bt709 else _yuv_to_rgb(0.299, 0.114)
+
+        def matrices(gain):  # gain: (columns, 3) in the order B, G, R
+            return self._to_card(np.einsum("ij,cj,jk->cik", back, gain[:, ::-1], read))
+        self.columns = matrices(stitcher.gain[:out_w])
+        if j:
+            self.band = slice(j.first, j.first + j.columns)
+            self.tables = [self._to_card(t[:out_h]).permute(2, 0, 1)[None] for t in stitcher.eyes]
+            self.small = [self._grid(self._to_card(t[j.small_places]), frame_w, frame_h) for t in stitcher.eyes]
+            self.weights = [self._to_card(w[:out_h]) for w in stitcher.weights]
+            self.gains = [matrices(g) for g in stitcher.gains]
+            self.parts = [self._to_card(p[:out_h]) for p in (-j.share, 1 - j.share)]
+            self.places = self._to_card(np.stack([stitcher.bx, stitcher.by], -1)[:out_h])
+            self.full_h = len(j.share)
+            self.ahead = 2
+            self.pool = ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 2))
+
+    def _to_card(self, array):
+        return self.torch.from_numpy(np.ascontiguousarray(array, np.float32)).cuda()
+
+    def _grid(self, places, w, h):
+        """Pixels (..., h, w, 2) -> what grid_sample wants"""
+        out = (places + 0.5) * 2 / self.torch.tensor([w, h], device="cuda") - 1
+        return out if out.dim() == 4 else out[None]
+
+    def _colored(self, y, c, matrix):
+        yuv = self.torch.cat([y, c], 1)
+        return self.torch.einsum("cij,njhc->nihc", matrix, yuv)
+
+    def start(self, frames):
+        """Brings the frames to the card, and lets the processor begin with the join. For finish()."""
+        torch, w, h, n = self.torch, self.w, self.h, len(frames)
+        with torch.inference_mode():
+            raw = torch.from_numpy(frames).cuda()
+            y = raw[:, :w * h].view(n, 1, h, w).float() - 16
+            c = raw[:, w * h:].view(n, h // 2, w // 2, 2).permute(0, 3, 1, 2).float() - 128
+            searches = []
+            if self.join:
+                small = [(self._sample(y, g) * 255 / 219).round().clamp(0, 255).byte()[:, 0].cpu().numpy() for g in self.small]
+                searches = [self.pool.submit(self.join.shifts, a, b) for a, b in zip(*small)]
+        return y, c, searches
+
+    def finish(self, started):
+        """What start() returned -> NV12 frames (n, bytes)"""
+        y, c, searches = started
+        torch, w, h, n, j = self.torch, self.w, self.h, len(y), self.join
+        began = time.perf_counter()
+        shifts = [search.result() for search in searches]
+        self.waited = time.perf_counter() - began
+        with torch.inference_mode():
+            at_y, at_c, seen = self.layers[0]
+            out = self._colored(self._sample(y, at_y), self._sample(c, at_c), self.columns) * seen
+            if j:
+                shifts = np.stack(shifts)
+                shifts = torch.from_numpy(shifts).cuda().permute(0, 3, 1, 2)
+                shifts = torch.nn.functional.interpolate(shifts, (self.full_h, j.columns), mode="bilinear", align_corners=False)
+                shifts = shifts[:, :, :self.out_h].permute(0, 2, 3, 1) * j.SMALL
+                band = 0
+                for table, part, weight, gain in zip(self.tables, self.parts, self.weights, self.gains):
+                    grid = self._grid(self.places + part[..., None] * shifts, j.columns, table.shape[2])
+                    at = self._sample_each(table.expand(n, -1, -1, -1), grid).permute(0, 2, 3, 1)
+                    # the color planes are half as large, with the same corners
+                    band = band + self._colored(self._sample_each(y, self._grid(at, w, h)),
+                                                self._sample_each(c, self._grid((at + 0.5) / 2 - 0.5, w // 2, h // 2)), gain) * weight
+                out[..., self.band] = band
+            out_y, out_c = out[:, :1], torch.nn.functional.avg_pool2d(out[:, 1:], 2)
+            out_y = (out_y + 16).round().clamp(16, 235).byte().reshape(n, -1)
+            out_c = (out_c + 128).round().clamp(16, 240).byte().permute(0, 2, 3, 1).reshape(n, -1)
+            return torch.cat([out_y, out_c], 1).cpu().numpy()
+
+    def stitch(self, frames):
+        """NV12 frames (n, bytes) -> NV12 frames (n, bytes)"""
+        return self.finish(self.start(frames))
+
+    def _sample_each(self, planes, grids):
+        return self.torch.nn.functional.grid_sample(planes, grids, mode="bilinear", padding_mode="border", align_corners=False)
+
+
 def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_frame, end_frame, codec_args,
                      end_certain=True):
     """Reads, joins and saves with the graphics card, in one pass through the video. Finished parts
     are kept on disk as in _process_parallel(), so running the same command again continues."""
+    import collections
     import queue
     import tempfile
     import threading
@@ -1687,7 +1885,7 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
     parts = [(s, min(s + part_len, end_frame)) for s in range(start_frame, end_frame, part_len)]
     work_dir = _open_work_dir(args, dict(
         video=_file_sig(args.video), config=_file_sig(args.config), start=start_frame, end=end_frame,
-        chunk_len=part_len, codec=codec_args, size=[out_w, out_h], blend=args.blend_width, join="card"))
+        chunk_len=part_len, codec=codec_args, size=[out_w, out_h], blend=args.blend_width, join="card", even_join=args.even_join))
 
     def path(i):
         return os.path.join(work_dir, f"chunk_{i:05d}.mp4")
@@ -1699,9 +1897,14 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
     if counts:
         print(f"[process] resuming: {len(counts)} of {len(parts)} chunks are already finished")
     if len(counts) < len(parts):
-        card = _CardStitcher(stitcher, frame_w, frame_h, out_w, out_h,
+        kind = _CardPanorama if stitcher.cfg.panorama else _CardStitcher
+        card = kind(stitcher, frame_w, frame_h, out_w, out_h,
                              _color_info(args.video).get("color_space") == "bt709")
         size = frame_w * frame_h * 3 // 2
+        pool = getattr(card, "pool", None)
+        speed = Speed(args.notes, pool._max_workers if pool else 0)
+        speed.begin(f"Stitching {total} frames on the graphics card, output {out_w}x{out_h}, from frame {sum(counts)}"
+                    + ("" if pool else ", without evening out the join"))
         first = parts[len(counts)][0]
         log = tempfile.TemporaryFile()  # not a pipe: nobody reads it until the end
         # Counts frames from the beginning, because seeking in these recordings can be off by some.
@@ -1733,11 +1936,13 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
                     while left:
                         want = min(batch, left)
                         buf, got = bytearray(want * size), 0
+                        began = time.perf_counter()
                         while got < len(buf):
                             n = reader.stdout.readinto(memoryview(buf)[got:])
                             if not n:
                                 break
                             got += n
+                        speed.add("read", time.perf_counter() - began)
                         frames = got // size
                         if frames:
                             put(waiting, (i, np.frombuffer(buf, np.uint8, frames * size).reshape(frames, size)))
@@ -1764,6 +1969,7 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
                 with open(path(current) + ".done", "w") as f:
                     f.write(str(n))
                 counts.append(n)
+                speed.part(n, sum(counts) - already == n)
                 done = sum(counts)
                 rate = (done - already) / max(0.001, time.time() - t0)
                 print(f"[process] {done}/{total} frames done ({len(counts)}/{len(parts)} chunks), {rate:.1f} fps, "
@@ -1781,7 +1987,9 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
                              "-s", f"{out_w}x{out_h}", "-r", str(fps), "-i", "-", "-an"] + codec_args
                             + [path(i) + ".part.mp4"], stdin=subprocess.PIPE, stderr=log)
                         savers.append(saver)
+                    began = time.perf_counter()
                     saver.stdin.write(frames)
+                    speed.add("save", time.perf_counter() - began)
                     n += len(frames)
                 if saver and not stop.is_set():
                     finish()
@@ -1792,13 +2000,37 @@ def _process_on_card(args, stitcher, frame_w, frame_h, fps, out_w, out_h, start_
         threads = [threading.Thread(target=t, daemon=True) for t in (read, save)]
         for t in threads:
             t.start()
+        cv_threads = cv2.getNumThreads()
+        cv2.setNumThreads(1)  # the frames are spread over threads already: more per frame is slower
         try:
-            while (item := get(waiting)) is not None:
-                put(ready, (item[0], card.stitch(item[1])))
+            def timed(what, act, *values):
+                began = time.perf_counter()
+                result = act(*values)
+                speed.add(what, time.perf_counter() - began)
+                return result
+
+            started, more = collections.deque(), True  # the processor is busy with these, the oldest first
+            while more or started:
+                while more and len(started) <= card.ahead:
+                    item = timed("wait_read", get, waiting)
+                    if item is None:
+                        more = False
+                    else:
+                        started.append((item[0], timed("card", card.start, item[1])))
+                if started:
+                    i, frames = started.popleft()
+                    out = timed("card", card.finish, frames)
+                    speed.add("wait_shifts", card.waited)
+                    speed.add("card", -card.waited)
+                    timed("wait_save", put, ready, (i, out))
             put(ready, None)
             threads[1].join()
+            if not failed:
+                speed.end(sum(counts) - already)
         finally:
             stop.set()
+            speed.done.set()
+            cv2.setNumThreads(cv_threads)
             for p in [reader, *savers]:
                 if p.poll() is None:
                     p.kill()
@@ -1832,7 +2064,7 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
 
     work_dir = _open_work_dir(args, dict(video=_file_sig(args.video), config=_file_sig(args.config), start=start_frame,
                     end=end_frame, chunk_len=chunk_len, scale=args.scale, codec=codec_args,
-                    size=[out_w, out_h], blend=args.blend_width))
+                    size=[out_w, out_h], blend=args.blend_width, even_join=args.even_join))
 
     def final_path(i):
         return os.path.join(work_dir, f"chunk_{i:05d}.mp4")
@@ -1865,6 +2097,8 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
     t0 = time.time()
     frames_this_run = 0
     last_error = {}
+    speed = Speed(args.notes)
+    speed.begin(f"Stitching {total} frames with the processor, output {out_w}x{out_h}. {getattr(args, '_no_card', '')}".rstrip())
     for attempt in range(3):
         todo = [i for i in range(n_chunks) if i not in accepted]
         if not todo:
@@ -1872,7 +2106,7 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
         if attempt:
             print(f"[process] retrying {len(todo)} chunk(s) that did not finish (attempt {attempt + 1})")
         jobs = [(i, args.video, args.config, args.blend_width, bounds[i][0], bounds[i][1], fps,
-                 out_w, out_h, codec_args, final_path(i) + ".part.mp4", cv_threads) for i in todo]
+                 out_w, out_h, codec_args, final_path(i) + ".part.mp4", cv_threads, args.even_join) for i in todo]
         print(f"[process] {workers} workers, {len(jobs)} chunks to do "
               f"(chunks of up to {chunk_len} frames)")
         with mp.get_context("spawn").Pool(min(workers, len(jobs))) as pool:
@@ -1894,6 +2128,7 @@ def _process_parallel(args, fps, out_w, out_h, start_frame, end_frame, codec_arg
                     last_error[idx] = err or f"only {n} of {expected(idx)} frames were read"
                     if part and os.path.exists(part):
                         os.remove(part)
+    speed.end(frames_this_run, "Without the graphics card, the processor joins the pictures, which takes much longer.")
     missing = [i for i in range(n_chunks) if i not in accepted]
     if missing:
         for i in missing[:5]:
@@ -2051,7 +2286,7 @@ def cmd_queue_add(args):
         argv = argv[1:]
     if not argv:
         sys.exit("Nothing to queue. Example:\n  python stereo_stitch.py queue-add "
-                 "\"D:\\...\\20260822_101500\" -c config_video3_homography.json --keep-audio")
+                 "\"D:\\...\\20260822_101500\" -c my_mount.json --keep-audio")
     parser = build_parser()
     try:
         parsed = parser.parse_args(["process"] + argv)
@@ -2300,6 +2535,8 @@ def build_parser():
     p_al = sub.add_parser("align", help="automatic alignment between the two undistorted halves")
     p_al.add_argument("video")
     p_al.add_argument("--time", type=float, default=5.0)
+    p_al.add_argument("--auto", action="store_true",
+                       help="with --model panorama: try several moments instead of --time, and take what most agree on")
     p_al.add_argument("-c", "--config", default="config.json")
     p_al.add_argument("--lens-k1", type=float, default=None,
                        help="mild radial lens correction (use instead of fisheye); negative = undo barrel "
@@ -2316,7 +2553,7 @@ def build_parser():
                        help="keep the full irregular canvas instead of cropping to a rectangle")
     p_al.add_argument("--residual", action=argparse.BooleanOptionalAction, default=True,
                        help="add a smooth quadratic correction on top of the alignment (default on)")
-    p_al.add_argument("--model", choices=["similarity", "homography"], default="similarity",
+    p_al.add_argument("--model", choices=["similarity", "homography", "panorama"], default="similarity",
                        help="alignment model; homography handles perspective/tilted mounts better")
     p_al.add_argument("--blend-width", type=int, default=None,
                        help="feather width in px around the seam (0 = hard cut, no blending)")
@@ -2324,6 +2561,12 @@ def build_parser():
                        help="skip fisheye correction entirely, stitch the raw distorted halves")
     _add_aspect_flags(p_al)
     p_al.set_defaults(func=cmd_align)
+
+    p_sh = sub.add_parser("shape", help="choose the outline of the picture, for a calibration made with --model panorama")
+    p_sh.add_argument("shape", choices=["natural", "rectangle"],
+                       help="natural: least distortion, black outline. rectangle: no black, the sides are enlarged to fill it")
+    p_sh.add_argument("-c", "--config", default="config.json")
+    p_sh.set_defaults(func=cmd_shape)
 
     p_am = sub.add_parser("align-manual", help="interactive point-click alignment (needs a display)")
     p_am.add_argument("video")
@@ -2352,6 +2595,9 @@ def build_parser():
     p_sp.add_argument("--time", type=float, default=5.0)
     p_sp.add_argument("-c", "--config", default="config.json")
     p_sp.add_argument("-o", "--output", default="stitch_preview.png")
+    p_sp.add_argument("--even-join", action=argparse.BooleanOptionalAction, default=True,
+                      help="only for calibrations made with --model panorama: shift near things so that they don't jump "
+                           "where the two pictures meet")
     p_sp.set_defaults(func=cmd_stitch_preview)
 
     p_pr = sub.add_parser("process", help="stitch the whole video")
@@ -2380,9 +2626,14 @@ def build_parser():
                        help="quality, lower = better (default: 24 with nvenc, 18 with the CPU encoder)")
     p_pr.add_argument("--preset", default="medium",
                        help="libx264 speed preset, e.g. veryfast, fast, medium (default medium)")
+    p_pr.add_argument("--notes", default=None, metavar="FILE",
+                       help="also add the notes about the speed, and what limits it, to this text file")
     p_pr.add_argument("--keep-audio", action="store_true", help="mux original audio (needs ffmpeg)")
     p_pr.add_argument("--blend-width", type=int, default=None,
                        help="override the config's seam feather width for this run")
+    p_pr.add_argument("--even-join", action=argparse.BooleanOptionalAction, default=True,
+                      help="only for calibrations made with --model panorama: shift near things so that they don't jump "
+                           "where the two pictures meet")
     p_pr.set_defaults(func=cmd_process)
 
     p_lt = sub.add_parser("lens-test", help="contact sheet of mild lens corrections with a straight-line grid")

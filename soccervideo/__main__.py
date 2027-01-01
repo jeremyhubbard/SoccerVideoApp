@@ -4,12 +4,13 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
+from soccervideo.settings import Settings
 from soccervideo.window import Window
 
 
 def main() -> int:
     app = QApplication(sys.argv)
-    window = Window()
+    window = Window(Settings.start())
     window.show()
     return app.exec()
 

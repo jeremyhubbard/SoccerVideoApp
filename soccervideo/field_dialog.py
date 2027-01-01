@@ -225,12 +225,11 @@ class FieldDialog(QDialog):
         self.close_up.marks = self.whole.marks = marks
         self.whole.frame = self.close_up.view()[0]
         self.plan.now, self.plan.done = self.now, set(clicks)
-        right_kind = self.chosen.layout == self.layout_of_video
+        right_kind = fields.fits(self.chosen, self.layout_of_video)
         if not right_kind:
             self.task.setText(
-                "<b>This field can't be used for this game yet.</b> It was measured with recordings from before "
-                "2026-12-22. The camera's picture has changed since then, so the distances would be wrong. The field "
-                "has to be measured once with a new recording."
+                "<b>This field can't be used for this game.</b> The game was stitched with an older calibration that "
+                "doesn't fit it, so the distances would be wrong. Right-click on the game and choose Stitch again."
             )
         elif len(clicks) >= fields.ENOUGH and self.now in clicks:
             self.task.setText(f"<b>{len(clicks)} spots are marked.</b> Check that each cross is exactly on its corner, then click Measure the field.")

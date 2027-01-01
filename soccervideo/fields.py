@@ -20,7 +20,7 @@ ENOUGH = 4  # spots that must be clicked
 class Field:
     folder: Path
     name: str
-    layout: str  # of the recordings its lens was measured with, see detect_layout() in stereo_stitch.py
+    layout: str  # of the pictures its lens was measured in, see layout()
     size: tuple  # length and width, yards
     drawing: list  # {"color", "path": [[x, y], ...]} in yards
     spots: list  # {"text", "x", "y", "at": [x, y] in yards, "about": where it was in the first game}
@@ -39,8 +39,16 @@ def load(folder: Path | None = None) -> list:
 
 
 def layout(calibration: Path) -> str:
-    """Which kind of recording a calibration is for: "cut" (before 2026-12-22) or "whole"."""
-    return json.loads(calibration.read_text(encoding="utf-8")).get("layout", "cut")
+    """Which kind of picture a calibration makes: "panorama" with the lens correction, whatever the recording. Older
+    calibrations: "cut" (for recordings before 2026-12-22) or "whole"."""
+    data = json.loads(calibration.read_text(encoding="utf-8"))
+    return "panorama" if data.get("panorama") else data.get("layout", "cut")
+
+
+def fits(field: Field, picture: str) -> bool:
+    """Can this field be used in such a picture (see layout())? With the lens correction every field can: the
+    calibration knows the lens, so only the field's lines and sizes are needed."""
+    return picture in ("panorama", field.layout)
 
 
 def corners(field: Field, clicks: list) -> list:

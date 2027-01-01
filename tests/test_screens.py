@@ -181,6 +181,13 @@ class FieldTest(Folder):
         self.assertFalse(dialog.ok.isEnabled())
         self.assertIn("can't be used", dialog.task.text())
 
+    def test_every_field_fits_a_picture_with_the_lens_correction(self):
+        dialog = self.dialog(Setup(field="bu16", clicks=[[n, 5, 5] for n in range(5)]), layout="panorama")
+        self.assertTrue(dialog.ok.isEnabled())
+        for data, kind in (('{"panorama": {"lens": []}, "layout": "whole"}', "panorama"), ('{"layout": "whole"}', "whole"), ("{}", "cut")):
+            (self.dir / "c.json").write_text(data)
+            self.assertEqual(fields.layout(self.dir / "c.json"), kind)
+
     def test_wrong_times(self):
         dialog = self.dialog(Setup(field="bu16", clicks=[[n, 5, 5] for n in range(5)]))
         dialog.end.setText("0:00")

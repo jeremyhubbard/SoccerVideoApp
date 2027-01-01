@@ -35,7 +35,7 @@ class MeasureScreens:
         game = self.selected()[0]
         try:
             steps.check_tools()
-            calibration = steps.calibration_of(game, self.calibration.currentData() or "")
+            calibration = steps.calibration_of(game)
         except steps.NotReady as exc:
             QMessageBox.information(self, "Mark the field", str(exc))
             return

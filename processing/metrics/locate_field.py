@@ -1,6 +1,6 @@
 """A new camera position on a field that was measured before: a few corners are enough.
 
-    .venv\\Scripts\\python locate_field.py game2 --known clip1 --stitch ..\\VideoEditingScripts\\config_video3_homography.json
+    .venv\\Scripts\\python locate_field.py game2 --known clip1 --stitch ..\\..\\calibrations\\NAME.json
 
 Needs game2/empty_field.png (empty_field.py) and game2/corners.json, where some corners of the
 field are in that picture: [{"x": 0, "y": "edge", "pixel": [497, 475]}, ...]. The known folder has
@@ -17,7 +17,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
-from fit_field import Stitch, distance, draw, project, to_ground, trace, turn
+from fit_field import open_stitch, distance, draw, project, to_ground, trace, turn
 
 
 def level(rule, value):
@@ -44,7 +44,7 @@ def main():
     ap.add_argument("--known", required=True)
     ap.add_argument("--stitch", required=True)
     args = ap.parse_args()
-    folder, stitch = args.folder, Stitch(args.stitch)
+    folder, stitch = args.folder, open_stitch(args.stitch)
     image = cv2.imread(folder + "/empty_field.png")
     clean = image.copy()
     height, width = image.shape[:2]
@@ -54,7 +54,11 @@ def main():
     corners = json.load(open(folder + "/corners.json"))
     spots = [stitch.to_eyes(np.array([c["pixel"]], float)) for c in corners]
     places = np.array([[level(c["x"], value), level(c["y"], value), 0.0] for c in corners])
-    between = turn(*old["angles"][1]) @ turn(*old["angles"][0]).T  # the eyes are fixed to each other
+    if stitch.lens is not None:  # the calibration knows the camera. Otherwise it's the one the known field was measured with
+        lens_then, centers_then, between = stitch.lens, stitch.centers, stitch.between
+    else:
+        lens_then, centers_then = old["lens"], old["centers"]
+        between = turn(*old["angles"][1]) @ turn(*old["angles"][0]).T  # the eyes are fixed to each other
     v, u = np.mgrid[0:height:4, 0:width:4]
     coarse = np.stack([u.ravel(), v.ravel()], 1).astype(float)
     coarse_eye, coarse_spot = stitch.to_eyes(coarse)
@@ -63,7 +67,7 @@ def main():
         """place, facing of both eyes, lens, centers. p: place, angles, then small changes."""
         left = turn(*p[3:6])
         right = turn(*p[6:9] * 0.01) @ turn(0, 0, 0).T @ between @ left
-        return p[:3], (left, right), old["lens"] * (1 + 0.01 * p[9:13]), old["centers"] + p[13:17].reshape(2, 2)
+        return p[:3], (left, right), lens_then * (1 + 0.01 * p[9:13]), centers_then + p[13:17].reshape(2, 2)
 
     def corner_errors(cam):
         place, eyes, lens, centers = cam
@@ -141,7 +145,7 @@ def main():
     ground = positions(cam, *stitch.to_eyes(np.stack([u.ravel(), v.ravel()], 1).astype(float)))
     ground = ground.reshape(height, width, 2).astype(np.float32)
     np.savez_compressed(folder + "/map.npz", ground=ground, place=place, angles=np.array(eyes), lens=lens,
-                        centers=centers, sizes=json.dumps(value), stitch=args.stitch)
+                        centers=centers, sizes=json.dumps(value), stitch=args.stitch, layout=stitch.layout)
     draw(folder, image, ground, value)
 
 

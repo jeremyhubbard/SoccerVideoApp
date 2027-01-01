@@ -13,7 +13,6 @@ from soccervideo import fields, measuring
 
 ROOT = Path(__file__).resolve().parent.parent
 PROCESSING = ROOT / "processing"
-CALIBRATIONS = ROOT / "calibrations"
 STITCH = PROCESSING / "stitching" / "stereo_stitch.py"
 METRICS = PROCESSING / "metrics"
 
@@ -59,35 +58,59 @@ def check_tools() -> None:
         raise NotReady("ffmpeg is missing. It's needed for all video processing (see the README).")
 
 
-def calibrations() -> list:
-    return sorted(file.name for file in CALIBRATIONS.glob("*.json"))
+def next_calibration(game) -> Path:
+    """The calibration for stitching this game now. Becomes calibration.json once the new video is complete: until
+    then that one belongs to the old video. It's kept if stitching is stopped, so that it goes on with the same one."""
+    return game.folder / "calibration_new.json"
 
 
-def stitch(game, calibration: str) -> Step:
-    file = CALIBRATIONS / calibration
-    if not calibration or not file.is_file():
-        raise NotReady("Choose a calibration first.")
+def calibrate(game) -> Step:
+    """Work out how the two pictures fit together, from several moments of the game: processing/stitching/panorama.py."""
+    return Step("Calibrating", _align(game, next_calibration(game), "--auto"), STITCH.parent)
+
+
+def shape(file: Path, rectangle: bool) -> Step:
+    """Choose the outline of the picture. It's part of the calibration, because measuring has to know it too."""
+    command = [processing_python(), STITCH, "shape", "rectangle" if rectangle else "natural", "-c", file]
+    return Step("Calibrating", command, STITCH.parent)
+
+
+def calibrate_by_hand(game, seconds: float, rectangle: bool = False) -> list:
+    """From one moment that a person chose. Then stitches one picture to look at. See use_trial()."""
+    look = [processing_python(), STITCH, "stitch-preview", game.folder / longest(game), "--time", f"{seconds:g}"]
+    look += ["-c", trial(game), "-o", preview_file(game)]
+    return [
+        Step("Calibrating", _align(game, trial(game), "--time", f"{seconds:g}"), STITCH.parent),
+        shape(trial(game), rectangle),
+        Step("Making a preview", look, STITCH.parent),
+    ]
+
+
+def _align(game, file: Path, *moment) -> list:
     if game.missing:
         raise NotReady(f"These videos are missing: {', '.join(game.missing)}. Copy the game again.")
-    unfinished = game.stitched.with_name(game.stitched.stem + "_unfinished.mp4")
-    command = [processing_python(), STITCH, "process", game.folder, "-c", file, "-o", unfinished, "--keep-audio"]
-    return Step("Stitching", command, STITCH.parent, made=(unfinished, game.stitched))
+    video = game.folder / longest(game)
+    return [processing_python(), STITCH, "align", video, *moment, "-c", file, "--rotate-halves", "180", "--model", "panorama"]
 
 
-def calibrate(game, seconds: float, name: str) -> list:
-    """Two steps: work out how the two pictures fit together, then stitch one picture to look at.
+def trial(game) -> Path:
+    """A calibration made by hand that nobody has agreed to yet."""
+    return game.folder / "calibration_trial.json"
 
-    The options are the ones from processing/stitching/GUIDE.md for recordings since December 2026.
-    """
+
+def stitching_notes(game) -> Path:
+    """How fast each stitching went, how busy the computer was, and what held it up. Written by speed.py."""
+    return game.folder / "stitching_notes.txt"
+
+
+def stitch(game, even_join: bool = True) -> Step:
+    file = next_calibration(game)
     if game.missing:
-        raise NotReady("Some videos of this game are missing.")
-    video, file, python = game.folder / longest(game), CALIBRATIONS / name, processing_python()
-    align = [python, STITCH, "align", video, "--time", f"{seconds:g}", "-c", file, "--correct-aspect"]
-    align += ["--width", "4056", "--no-fisheye", "--rotate-halves", "180", "--blend-width", "0"]
-    align += ["--model", "homography", "--ransac-thresh", "3"]
-    look = [python, STITCH, "stitch-preview", video, "--time", f"{seconds:g}", "-c", file]
-    look += ["-o", preview_file(game)]
-    return [Step("Calibrating", align, STITCH.parent), Step("Making a preview", look, STITCH.parent)]
+        raise NotReady(f"These videos are missing: {', '.join(game.missing)}. Copy the game again.")
+    command = [processing_python(), STITCH, "process", game.folder, "-c", file, "-o", game.unfinished, "--keep-audio",
+               "--notes", stitching_notes(game)]
+    command += [] if even_join else ["--no-even-join"]
+    return Step("Stitching", command, STITCH.parent, made=(game.unfinished, game.stitched))
 
 
 def longest(game) -> str:
@@ -152,16 +175,18 @@ def measure_field(game, field: fields.Field, calibration: Path, setup: measuring
     return Step("Measuring the field (about 2 minutes)", command, METRICS)
 
 
-def calibration_of(game, chosen: str) -> Path:
-    """The calibration this game was stitched with. Older games don't have a copy: then it's the chosen one."""
+def calibration_of(game) -> Path:
+    """The calibration this game was stitched with. Any other one would give wrong distances."""
     copy = game.folder / "calibration.json"
-    if copy.is_file():
-        return copy
-    if not chosen or not (CALIBRATIONS / chosen).is_file():
-        raise NotReady("Choose the calibration this game was stitched with first.")
-    return CALIBRATIONS / chosen
+    if not copy.is_file():
+        raise NotReady(
+            "This game was stitched before the lens correction, and can't be measured like that. Right-click on it and "
+            "choose Stitch again."
+        )
+    return copy
 
 
 def environment() -> dict:
-    """For the processing programs: say everything at once, and in the same encoding everywhere."""
-    return {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1"}
+    """For the processing programs: say everything at once, and in the same encoding everywhere. OpenCV doesn't
+    remark on single damaged pictures (-8: quiet), because that would hide why something didn't work."""
+    return {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1", "OPENCV_FFMPEG_LOGLEVEL": "-8"}

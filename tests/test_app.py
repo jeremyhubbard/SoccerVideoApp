@@ -25,15 +25,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QInputDialog, QMessageBox, QPushButton, QTableWidget  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget  # noqa: E402
 
 from soccervideo import check, check_details, drives, endurance, find, games, pi, ready, rehearsal, results, steps  # noqa: E402
 from soccervideo.camera_dialog import CameraDialog  # noqa: E402
 from soccervideo.colors_dialog import ColorsDialog, difference  # noqa: E402
 from soccervideo.graphs import Graphs, scale  # noqa: E402
 from soccervideo.player import Player  # noqa: E402
+from soccervideo import settings as settings_module  # noqa: E402
 from soccervideo.settings import Settings  # noqa: E402
 from soccervideo.window import Window  # noqa: E402
+from soccervideo.work import Job  # noqa: E402
 
 STEREOREC = Path(os.environ.get("STEREOREC_REPO") or Path(__file__).resolve().parent.parent / "stereorec")
 RESULT = " 47: on the field 24.0 min,  2241 yd ( 93 per min), top speed 13.8 mph at 8:27.3, in sight 63%\n"
@@ -59,16 +61,56 @@ class Folder(unittest.TestCase):
 
 
 class SettingsTest(Folder):
+    def setUp(self):
+        super().setUp()
+        self.file = self.dir / "a" / "settings.json"
+        self.options = self.dir / "a" / "options.json"
+
+    def change(self, **options):
+        self.options.write_text(json.dumps({**json.loads(self.options.read_text()), **options}))
+
     def test_round_trip_and_bad_values(self):
-        file = self.dir / "a" / "settings.json"
-        self.assertEqual(Settings.load(file), Settings())
-        Settings(storage="D:/Games", metrics=["speed"]).save(file)
-        self.assertEqual(Settings.load(file), Settings(storage="D:/Games", metrics=["speed"]))
-        file.write_text('{"storage": 5, "team": "blue", "unknown": 1}')
-        self.assertEqual(Settings.load(file), Settings(team="blue"))
-        for broken in ("", "[]", "{"):
-            file.write_text(broken)
-            self.assertEqual(Settings.load(file), Settings())
+        self.assertEqual(Settings.load(self.file), Settings())
+        self.assertFalse(self.options.exists())  # only when the app starts, or saves
+        some = Settings(storage="D:/Games", metrics=["speed"], rectangle=True, team="blue", flip=True)
+        some.save(self.file)
+        self.assertEqual(Settings.load(self.file), some)
+        self.assertNotIn("storage", json.loads(self.options.read_text()))
+        self.change(our_shirts="pink", clean_up_the_seam="no", unknown=1, remove_edge_distortion=True)
+        self.assertEqual(Settings.load(self.file), dataclasses.replace(some, rectangle=False, team="white"))
+        for file in (self.file, self.options):
+            for broken in ("", "[]", "{"):
+                file.write_text(broken)
+                Settings.load(self.file)
+        self.assertEqual(Settings.load(self.file), Settings())
+        self.assertIn(str(self.options), Settings.load(self.file).problem)
+
+    def test_the_first_run_makes_the_options_file(self):
+        self.assertEqual(Settings.start(self.file), Settings())
+        self.assertTrue(json.loads(self.options.read_text())["clean_up_the_seam"])
+        self.change(stitch=False)
+        self.assertEqual(Settings.start(self.file).steps, ["metrics"])  # not made again
+
+    def test_options_of_an_older_version_are_kept(self):
+        self.write("a/settings.json", '{"storage": "D:/Games", "team": "blue", "steps": ["stitch"], "rectangle": true}')
+        settings = Settings.start(self.file)
+        self.assertEqual((settings.storage, settings.team, settings.steps, settings.rectangle), ("D:/Games", "blue", ["stitch"], True))
+        written = json.loads(self.options.read_text())
+        self.assertEqual([written[k] for k in ("stitch", "measure_speed", "our_shirts", "remove_edge_distortion")], [True, False, "blue", False])
+        self.assertEqual(Settings.load(self.file), settings)
+
+    def test_edits_made_while_the_app_is_open_stay(self):
+        settings = Settings.start(self.file)
+        self.change(our_shirts="blue", clean_up_the_seam=False)
+        settings.keeper, settings.even_join = "dark", True
+        settings.team = "red"  # changed in both: the app is the last one
+        settings.save(self.file)
+        settings.save(self.file)
+        now = Settings.load(self.file)
+        self.assertEqual((now.team, now.keeper, now.even_join), ("red", "dark", False))
+        self.options.write_text("{oops")
+        settings.save(self.file)
+        self.assertEqual((self.options.parent / "options_unreadable.json").read_text(), "{oops")
 
 
 class GamesTest(Folder):
@@ -93,6 +135,19 @@ class GamesTest(Folder):
         self.assertEqual(game.status, "Measured")
         (game.folder / "video.ts").unlink()
         self.assertIn("missing", games.read_game(game.folder).status)
+
+    def test_status_of_a_stopped_stitching(self):
+        game = self.game()
+        parts = steps.stitch(game).made[0].name + ".chunks"
+        self.write(f"{game.session}/{parts}/manifest.json", '{"start": 0, "end": 4000}')
+        self.assertEqual(game.status, "Stitching stopped at 0%")
+        self.write(f"{game.session}/{parts}/chunk_00000.mp4.done", "1800")
+        self.write(f"{game.session}/{parts}/chunk_00001.mp4.part.mp4", "half")  # doesn't count
+        self.assertEqual(game.status, "Stitching stopped at 45%")
+        game.stitched.write_bytes(b"")  # there's a complete one from before
+        self.assertEqual(game.status, "Stitched, stitching again stopped at 45%")
+        self.write(f"{game.session}/{parts}/manifest.json", "{")
+        self.assertEqual(game.status, "Stitched")
 
     def test_rename(self):
         game = self.game(videos=["video.ts", "video_2.ts"])
@@ -143,8 +198,6 @@ class StepsTest(Folder):
 
     def test_what_is_missing_is_said(self):
         game = self.game()
-        with self.assertRaisesRegex(steps.NotReady, "calibration"):
-            steps.stitch(game, "")
         with self.assertRaisesRegex(steps.NotReady, "Stitch this game first"):
             steps.metrics(game, "white", "red", 40)
         game.stitched.write_bytes(b"")
@@ -158,7 +211,33 @@ class StepsTest(Folder):
         with self.assertRaisesRegex(steps.NotReady, "video_2.ts"):
             game = self.game(videos=["video.ts", "video_2.ts"])
             (game.folder / "video_2.ts").unlink()
-            steps.stitch(games.read_game(game.folder), steps.calibrations()[0])
+            steps.stitch(games.read_game(game.folder))
+        with self.assertRaisesRegex(steps.NotReady, "video_2.ts"):
+            steps.calibrate(games.read_game(game.folder))
+
+    def test_stitching_options(self):
+        game = self.game()
+        used = steps.next_calibration(game)
+        self.assertIn(used, steps.stitch(game).command)
+        self.assertNotIn("--no-even-join", steps.stitch(game).command)
+        self.assertIn(steps.stitching_notes(game), steps.stitch(game).command)
+        self.assertIn("--no-even-join", steps.stitch(game, even_join=False).command)
+        self.assertTrue({used, "--auto", "panorama"} <= set(steps.calibrate(game).command))
+        for chosen, word in ((False, "natural"), (True, "rectangle")):
+            self.assertTrue({"shape", word, used} <= set(steps.shape(used, chosen).command))
+            self.assertIn(word, steps.calibrate_by_hand(game, 2280, chosen)[1].command)
+        align, shape, look = steps.calibrate_by_hand(game, 2280)
+        self.assertIn(steps.trial(game), shape.command)
+        for step in (align, look):  # not used before somebody has looked at it
+            self.assertTrue({steps.trial(game), "2280"} <= set(step.command))
+            self.assertNotIn(used, step.command)
+
+    def test_only_the_calibration_a_game_was_stitched_with(self):
+        game = self.game()
+        with self.assertRaisesRegex(steps.NotReady, "Stitch again"):
+            steps.calibration_of(game)
+        copy = self.write(f"{game.session}/calibration.json", "{}")
+        self.assertEqual(steps.calibration_of(game), copy)
 
 
 # Runs the camera's real copy tool on a folder that stands in for its drives.
@@ -177,6 +256,28 @@ sys.exit(copy_videos.main(["--ssh", sys.argv[1]]))
 
 
 @unittest.skipUnless((STEREOREC / "tools" / "copy_videos.py").is_file(), "needs the StereoRec project")
+@unittest.skipUnless(sys.platform == "win32", "only done on Windows")
+class AwakeTest(unittest.TestCase):
+    def test_the_computer_stays_awake_during_a_job(self):
+        import ctypes
+
+        def asked():  # setting it tells what it was before
+            before = ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000000)) & 0xFFFFFFFF
+            ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(before))
+            return bool(before & 1)
+
+        for fails in (False, True):
+            during = []
+
+            def work(job):
+                during.append(asked())
+                if fails:
+                    raise ValueError("no")
+
+            Job(work).run()  # on this thread, to see what's left afterwards
+            self.assertEqual((during, asked()), ([True], False))
+
+
 class CopyTest(Folder):
     def setUp(self):
         super().setUp()
@@ -1234,15 +1335,90 @@ class WindowTest(Folder):
         self.assertEqual(window.results.columnCount(), 5)
         self.assertTrue(window.start_button.isEnabled())
 
-    def test_a_job_that_needs_the_user_says_so(self):
-        self.game()
+    def test_stitching_options_and_their_places(self):
+        window = Window(Settings(storage=str(self.dir)))
+        usual, advanced = (window.option_tabs.widget(n) for n in (0, 1))
+        self.assertEqual(window.option_tabs.tabText(1), "Advanced options")
+        self.assertTrue(advanced.isAncestorOf(window.even_join) and window.even_join.isChecked())
+        self.assertTrue(advanced.isAncestorOf(window.odd_outline) and window.odd_outline.isChecked())
+        with mock.patch.object(Settings, "save"):
+            for ticked in (False, True):  # ticked: the odd outline, and not the rectangle
+                window.odd_outline.setChecked(ticked)
+                window.remember()
+                self.assertEqual(window.settings.rectangle, not ticked)
+                self.assertEqual(Window(window.settings).odd_outline.isChecked(), ticked)
+        self.assertEqual(window.even_join.text(), "Clean up the seam")
+        self.assertEqual(window.odd_outline.text(), "Remove Edge Distortion (Odd Video Outline)")
+        for tab in (usual, advanced):
+            self.assertFalse(tab.isAncestorOf(window.start_button))  # always there
+
+    def test_closing_saves_the_options(self):
+        mock.patch.stopall()
+        file = self.dir / "settings" / "settings.json"
+        with mock.patch.object(settings_module, "settings_file", return_value=file):
+            window = Window(Settings.start())
+            window.odd_outline.setChecked(False)
+            window.even_join.setChecked(False)
+            window.stitch.setChecked(False)
+            window.team.setCurrentText("dark")
+            window.close()
+            again = Window(Settings.start())
+            self.assertFalse(again.odd_outline.isChecked() or again.even_join.isChecked() or again.stitch.isChecked())
+            self.assertEqual(again.team.currentText(), "dark")
+            with mock.patch("soccervideo.window.QDesktopServices.openUrl", return_value=True) as opened:
+                again.options_button.click()
+            self.assertEqual(Path(opened.call_args[0][0].toLocalFile()), file.with_name("options.json"))
+
+    def test_calibrating_by_hand(self):
+        game = self.game(videos=["video.ts", "video_2.ts"])
         window = Window(Settings(storage=str(self.dir)))
         window.table.selectRow(0)
-        with mock.patch.object(steps, "check_tools"):
+        told, answers = [], [QDialog.Rejected, QDialog.Accepted]
+
+        def fill_in(dialog):
+            moment = dialog.findChild(QLineEdit)
+            if moment is None:  # Does this fit?
+                return answers.pop(0)
+            ok = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Ok)
+            self.assertTrue(any("of 2 (min:sec)" in label.text() for label in dialog.findChildren(QLabel)))
+            for wrong in ("2280", "1:75", ""):
+                moment.setText(wrong)
+                ok.click()
+                self.assertEqual(dialog.result(), QDialog.Rejected)  # still open
+            moment.setText("38:00")
+            ok.click()
+            return dialog.result()
+
+        def made(game, seconds, rectangle):
+            self.assertEqual((seconds, rectangle), (2280, False))
+            steps.trial(game).write_text("mine")
+            return []
+
+        with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "calibrate_by_hand", side_effect=made), \
+                mock.patch.object(QMessageBox, "information", side_effect=lambda *a: told.append(a[2])), \
+                mock.patch.object(QDialog, "exec", fill_in):
+            for used in (False, True):
+                self.menu(window)["Calibrate by hand..."].trigger()
+                self.wait(window)
+                self.assertFalse(steps.trial(game).exists())
+                self.assertEqual(steps.next_calibration(game).is_file(), used)
+        self.assertEqual((len(told), answers), (6, []))
+        self.assertIn("choose Stitch to use it", window.said.text())
+
+    def test_a_game_that_cannot_be_calibrated(self):
+        first, second = self.game("20261219_100000"), self.game("20261222_131124")
+        window = Window(Settings(storage=str(self.dir), steps=["stitch"]))
+        window.table.selectAll()
+        fails = steps.Step("Calibrating", [sys.executable, "-c", "import sys; sys.exit('too dark')"], self.dir)
+        with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "calibrate", return_value=fails) as tried, \
+                mock.patch.object(steps, "stitch") as stitch:
             window.process()
             self.assertFalse(window.start_button.isEnabled())
             self.wait(window)
-        self.assertIn("Choose a calibration first", window.said.text())
+        self.assertEqual(tried.call_count, 2)  # the other game had its chance too
+        stitch.assert_not_called()
+        self.assertIn("too dark", window.said.text())
+        self.assertIn("Calibrate by hand", window.said.text())
         self.assertTrue(window.start_button.isEnabled())
 
     def test_stitching_checks_the_recording(self):
@@ -1254,11 +1430,8 @@ class WindowTest(Folder):
         )):
             storage = self.dir / str(number)
             game = self.game(f"{number}/20261222_131124", session_id="20261222_131124")
-            self.write("calibrations/a.json", "{}")
             window = Window(Settings(storage=str(storage)))
             window.table.selectRow(0)
-            window.calibration.addItem("a", "a.json")
-            window.calibration.setCurrentIndex(window.calibration.findData("a.json"))
             for metric in window.metrics.values():
                 metric.setChecked(False)
 
@@ -1270,15 +1443,20 @@ class WindowTest(Folder):
                 return outcome
 
             made = steps.Step("Stitching", [sys.executable, "-c", f"open({str(game.stitched)!r}, 'w').close()"], self.dir)
-            with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "CALIBRATIONS", self.dir / "calibrations"), \
+            calibrated = steps.Step("Calibrating", [sys.executable, "-c", f"open({str(steps.next_calibration(game))!r}, 'w').write('new')"], self.dir)
+            with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "calibrate", return_value=calibrated), \
+                    mock.patch.object(steps, "shape", side_effect=lambda file, rectangle: steps.Step("Calibrating", [sys.executable, "-c", ""], self.dir)) as shaped, \
                     mock.patch.object(steps, "stitch", return_value=made), mock.patch.object(check, "recording", side_effect=recording) as ran:
+                window.odd_outline.setChecked(not saved)
                 for again in (False, True):  # the second time it's stitched already
                     window.process()
                     self.wait(window)
                     if not again:
                         self.assertIn(text, window.said.text())
+                shaped.assert_called_once_with(steps.next_calibration(game), saved)
                 self.assertEqual(ran.call_count, 1)
             self.assertTrue(game.stitched.is_file())
+            self.assertTrue((game.folder / "calibration.json").is_file())  # for marking the field later
             self.assertEqual(["Pictures: 3000" in report.text for report in results.load(storage)], [True] * saved)
 
     def test_steps_run_report_fail_and_stop(self):
@@ -1696,6 +1874,143 @@ class WindowTest(Folder):
                 window.rename_button.click()
             self.assertEqual(window.table.item(0, 0).text(), title)
         self.assertTrue(window.rename_button.isEnabled())  # still selected
+
+    def menu(self, window):
+        """{text: action} of the menu for the selected games."""
+        menu = window.game_menu()
+        self.addCleanup(menu.deleteLater)
+        return {action.text(): action for action in menu.actions() if action.text()}
+
+    def test_the_menu_offers_what_is_possible(self):
+        self.game("20261219_100000")
+        newer = self.game("20261222_131124")
+        newer.stitched.write_bytes(b"")
+        steps.stitching_notes(newer).write_text("fast")
+        window = Window(Settings(storage=str(self.dir)))
+
+        def possible():
+            return [text.split(" (")[0] for text, action in self.menu(window).items() if action.isEnabled()]
+
+        window.table.selectRow(0)
+        self.assertEqual(possible(), [
+            "Play", "Stitch again...", "Calibrate by hand...", "Check the recording", "Rename...", "Open folder", "Stitching speed", "Delete the stitched video...", "Delete the game...",
+        ])
+        window.table.selectRow(1)
+        self.assertEqual(possible(), ["Play", "Stitch", "Calibrate by hand...", "Check the recording", "Rename...", "Open folder", "Delete the game..."])
+        window.table.selectAll()
+        with mock.patch.object(window, "process_games") as process:
+            self.menu(window)["Stitch"].trigger()
+        (some, stitch, metrics), _ = process.call_args
+        self.assertEqual(([game.session for game in some], stitch, metrics), (["20261219_100000"], True, False))
+        self.assertEqual(possible(), ["Stitch", "Stitch again...", "Delete the stitched video...", "Delete 2 games..."])
+        window.table.selectRow(0)
+        self.assertNotIn("Stitch", self.menu(window))
+        window.table.selectRow(1)
+        window.job = mock.Mock()  # busy
+        self.assertEqual(possible(), ["Play", "Open folder"])
+        window.job = None
+
+    def test_stitch_again(self):
+        game = self.game()
+        game.stitched.write_text("old")
+        kept = self.write(f"{game.session}/calibration.json", "old")
+        window = Window(Settings(storage=str(self.dir)))
+        window.table.selectRow(0)
+        half = self.dir / "half.mp4"
+
+        def stitch(code):
+            code = f"import sys; open({str(half)!r}, 'w').write('new'); sys.exit({code})"
+            return steps.Step("Stitching", [sys.executable, "-c", code], self.dir, made=(half, game.stitched))
+
+        calibrated = steps.Step("Calibrating", [sys.executable, "-c", f"open({str(steps.next_calibration(game))!r}, 'w').write('new')"], self.dir)
+        with mock.patch.object(steps, "check_tools"), mock.patch.object(steps, "calibrate", return_value=calibrated) as tried, \
+                mock.patch.object(steps, "shape", side_effect=lambda file, rectangle: steps.Step("Calibrating", [sys.executable, "-c", ""], self.dir)) as shaped, \
+                mock.patch.object(window, "check_stitched", return_value=""), mock.patch.object(steps, "stitch") as made, \
+                mock.patch.object(window, "confirm_stitch_again", return_value=False) as asked:
+            def again():
+                self.menu(window)["Stitch again..."].trigger()
+                self.wait(window)
+                return game.stitched.read_text()
+
+            self.assertEqual(again(), "old")
+            made.assert_not_called()
+            asked.return_value = True
+            made.return_value = stitch(1)
+            self.assertEqual(again(), "old")  # it didn't work, so nothing is lost
+            self.assertEqual(kept.read_text(), "old")  # still belongs to the old video
+            made.return_value = stitch(0)
+            player = window.player = mock.Mock()
+            self.assertEqual(again(), "new")
+            player.close.assert_called_once()
+            window.player = None
+            self.assertEqual(tried.call_count, 1)  # going on after a stop keeps the calibration
+            self.assertEqual(kept.read_text(), "new")
+            again()
+            self.assertEqual(tried.call_count, 2)  # but a complete video is followed by a new one
+
+    def test_right_click(self):
+        self.game("20261219_100000")
+        self.game("20261222_131124")
+        window = Window(Settings(storage=str(self.dir)))
+        window.show()
+        self.addCleanup(window.close)
+        opened = []
+        with mock.patch.object(window, "game_menu", side_effect=lambda: opened.append(window.selected()) or mock.Mock()):
+            for row in (1, 0):
+                spot = window.table.visualItemRect(window.table.item(row, 0)).center()
+                QTest.mouseClick(window.table.viewport(), Qt.RightButton, pos=spot)
+                window.table.customContextMenuRequested.emit(spot)
+            window.table.customContextMenuRequested.emit(window.table.viewport().rect().bottomLeft())  # no game there
+        self.assertEqual([[game.session for game in some] for some in opened], [["20261219_100000"], ["20261222_131124"]])
+
+    def test_check_from_the_menu(self):
+        self.game("20261219_100000")
+        self.game("20261222_131124")
+        window = Window(Settings(storage=str(self.dir)))
+        window.table.selectRow(1)
+        with mock.patch.object(window.tests, "check_recording") as checks:
+            self.menu(window)["Check the recording"].trigger()
+        checks.assert_called_once()
+        self.assertEqual(Path(window.tests.recording.currentData()).name, "20261219_100000")
+        self.assertIs(window.tabs.currentWidget(), window.tests)
+
+    def test_delete_from_the_menu(self):
+        def recycle(path):  # never the real one
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+            return True
+
+        keep, game = self.game("20261219_100000"), self.game("20261222_131124")
+        game.stitched.write_bytes(b"")
+        window = Window(Settings(storage=str(self.dir)))
+        window.table.selectRow(0)
+        with mock.patch.object(games, "recycle", side_effect=recycle) as recycled, \
+                mock.patch.object(window, "confirm_recycle", return_value=False) as asked:
+            self.menu(window)["Delete the game..."].trigger()
+            recycled.assert_not_called()
+            asked.return_value = True
+            player = window.player = mock.Mock()
+            self.menu(window)["Delete the stitched video..."].trigger()
+            player.close.assert_called_once()
+            window.player = None
+            self.assertEqual((game.stitched.exists(), (game.folder / "video.ts").exists()), (False, True))
+            self.assertEqual(window.table.item(0, 2).text(), "Not stitched yet")
+            recycled.side_effect = lambda path: False
+            with mock.patch.object(QMessageBox, "warning") as told:
+                self.menu(window)["Delete the game..."].trigger()
+            self.assertIn(game.title, told.call_args[0][2])
+            self.assertIn("Moved 0 of 1", window.said.text())
+            recycled.side_effect = recycle
+            self.menu(window)["Delete the game..."].trigger()
+        self.assertFalse(game.folder.exists())
+        self.assertEqual([g.folder for g in window.games], [keep.folder])
+
+    def test_deleting_asks_with_the_safe_answer_as_default(self):
+        window = Window(Settings())
+        shown = []
+        with mock.patch.object(QMessageBox, "exec", lambda box: shown.append((box.defaultButton().text(), box.informativeText()))):
+            self.assertFalse(window.confirm_recycle("Delete", ["Game 1"], 5e9, "Why"))
+        self.assertIn("Cancel", shown[0][0])
+        self.assertIn("Game 1", shown[0][1])
 
     def test_player(self):
         game = self.game(videos=["video.ts", "video_2.ts"])

@@ -22,8 +22,8 @@ with the same picture. The script chooses by itself and says which it uses.
 | `--preset` | `medium` | only for the processor |
 
 * Saving with the card needs a driver that fits the ffmpeg version. ffmpeg 9.1 needs NVIDIA driver 610 or newer.
-* The card can't save H.264 wider than 4096 pixels. With `config_lens12.json` (4550 wide) it joins the pictures and the
-  processor saves the video.
+* The card can't save H.264 wider than 4096 pixels. With a wider result it joins the pictures and the
+  processor saves the video. Calibrations made with `--model panorama` stay below that.
 * `--scale` turns joining on the card off.
 
 ### Speed
@@ -35,6 +35,10 @@ Ryzen 7 9800X3D and GeForce RTX 5070, output 3976x1072, December 2026:
 | Processor only | 17 | 30 seconds |
 | Processor joins, card saves | 20 | 30 seconds |
 | **Card does everything** | **154** | a whole game: 62.8 minutes of video in 12 min 50 s |
+
+With a calibration made with `--model panorama` (output about 3200x1450), stitching does about 118 frames per second with
+the join evened out, measured on one minute of a game on 2026-12-31. The processor finds what's near the camera while the
+card joins the frames before; when they took turns it was 60.
 
 For comparing computers, start at the beginning of the video (`--start 0`). The script reads through everything before
 the starting point, and that counts in the time.

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 import time
 import traceback
@@ -11,20 +10,19 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QFontDatabase, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from soccervideo import ball, games, pi, results, steps
+from soccervideo import ball, games, measuring, pi, results, steps
 from soccervideo.camera_dialog import CameraDialog
 from soccervideo.measure_screens import MeasureScreens
 from soccervideo.pi import PiError, Stopped
-from soccervideo.settings import Settings
+from soccervideo.settings import SHIRTS, Settings, options_file
 from soccervideo.tests_tab import TestsTab, check_and_save
 from soccervideo.work import Job, video_minutes
 
-SHIRTS = ("white", "blue", "red", "dark")
 _BYTES_PER_MINUTE = 91e6  # of a StereoRec recording
 
 
@@ -81,6 +79,8 @@ class Window(MeasureScreens, QMainWindow):
         self.table = filled_table(["Game", "Size", "Status"], [])
         self.table.itemSelectionChanged.connect(self.show_game)
         self.table.itemDoubleClicked.connect(lambda item: self.play())
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.open_menu)
         self.player = self.ball_screen = None
         self.copy_button = QPushButton("Camera...")
         self.copy_button.setToolTip("Start or stop recording, or copy recordings to this computer")
@@ -123,7 +123,7 @@ class Window(MeasureScreens, QMainWindow):
         self.tabs.addTab(split, "Games")
         self.tabs.addTab(self.tests, "Tests")
 
-        self.said = QLabel("Ready")
+        self.said = QLabel(self.settings.problem or "Ready")
         self.said.setWordWrap(True)
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
@@ -154,20 +154,33 @@ class Window(MeasureScreens, QMainWindow):
     def _options(self) -> QGroupBox:
         box = QGroupBox("What to do with the selected games")
         self.stitch = QCheckBox("Stitch the two pictures into one wide video, and check the recording")
+        self.stitch.setToolTip("Every game is calibrated first, from its own recording. That takes less than a minute.")
         self.stitch.setChecked("stitch" in self.settings.steps)
-        self.calibration = QComboBox()
-        self.calibrate_button = QPushButton("New calibration...")
-        self.calibrate_button.clicked.connect(self.new_calibration)
-        calibration = QHBoxLayout()
-        calibration.setContentsMargins(24, 0, 0, 0)
-        calibration.addWidget(QLabel("Calibration:"))
-        calibration.addWidget(self.calibration, 1)
-        calibration.addWidget(self.calibrate_button)
+        self.even_join = QCheckBox("Clean up the seam")
+        self.even_join.setToolTip("Keeps people from jumping where the two pictures meet. Takes a little longer. Things right behind somebody very close can bend a little.")
+        self.even_join.setChecked(self.settings.even_join)
+        self.odd_outline = QCheckBox("Remove Edge Distortion (Odd Video Outline)")
+        self.odd_outline.setToolTip(
+            "People and lines keep their shape best, but the video has black, curved edges. Without this, the video is a full "
+            "rectangle: the sides are enlarged to fill it, so long lines bend more, and people at the sides look larger."
+        )
+        self.odd_outline.setChecked(not self.settings.rectangle)
+        self.options_button = QPushButton("Open the options file")
+        self.options_button.setToolTip(
+            "All options of both tabs, for your user account. The app saves them there when it closes. What you change in the "
+            "file counts from the next start."
+        )
+        self.options_button.clicked.connect(self.open_options)
 
         self.metrics = {}
-        layout = QVBoxLayout(box)
+        usual, advanced = QWidget(), QWidget()
+        layout = QVBoxLayout(advanced)
+        layout.addWidget(self.odd_outline)
+        layout.addWidget(self.even_join)
+        layout.addStretch()
+        layout.addWidget(self.options_button, 0, Qt.AlignLeft)
+        layout = QVBoxLayout(usual)
         layout.addWidget(self.stitch)
-        layout.addLayout(calibration)
         layout.addWidget(QLabel("Measure the players:"))
         for key, name in games.METRICS.items():
             self.metrics[key] = QCheckBox(name)
@@ -219,8 +232,12 @@ class Window(MeasureScreens, QMainWindow):
         layout.addLayout(screens)
         self.start_button = QPushButton("Start")
         self.start_button.clicked.connect(self.process)
-        layout.addWidget(self.start_button)
-        self.fill_calibrations()
+        self.option_tabs = QTabWidget()
+        self.option_tabs.addTab(usual, "Options")
+        self.option_tabs.addTab(advanced, "Advanced options")
+        layout = QVBoxLayout(box)
+        layout.addWidget(self.option_tabs)
+        layout.addWidget(self.start_button)  # below both
         return box
 
     # -- what's on screen ----------------------------------------------------
@@ -251,7 +268,6 @@ class Window(MeasureScreens, QMainWindow):
         busy = self.job is not None
         some = self.selected()
         self.start_button.setEnabled(bool(some) and not busy)
-        self.calibrate_button.setEnabled(len(some) == 1 and not busy)
         self.rename_button.setEnabled(len(some) == 1 and not busy)
         self.play_button.setEnabled(len(some) == 1 and bool(some[0].playable()))
         self.field_button.setEnabled(len(some) == 1 and not busy and some[0].stitched.is_file())
@@ -277,16 +293,9 @@ class Window(MeasureScreens, QMainWindow):
             notes.insert(0, "The players don't have names yet, so one player can be in several rows.")
         self.notes.setText("\n".join(notes + clicked))
 
-    def fill_calibrations(self, choose: str = "") -> None:
-        choose = choose or self.settings.calibration
-        self.calibration.clear()
-        self.calibration.addItem("(choose one)", "")
-        for name in steps.calibrations():
-            self.calibration.addItem(name.removesuffix(".json"), name)
-        self.calibration.setCurrentIndex(max(0, self.calibration.findData(choose)))
-
     def remember(self) -> None:
-        self.settings.calibration = self.calibration.currentData() or ""
+        self.settings.even_join = self.even_join.isChecked()
+        self.settings.rectangle = not self.odd_outline.isChecked()
         self.settings.steps = (["stitch"] if self.stitch.isChecked() else []) + (["metrics"] if self.chosen_metrics() else [])
         self.settings.metrics = self.chosen_metrics() or self.settings.metrics
         self.settings.team, self.settings.keeper = self.team.currentText(), self.keeper.currentText()
@@ -343,12 +352,16 @@ class Window(MeasureScreens, QMainWindow):
             self.job.stop()
 
     def process(self) -> None:
-        some, calibration = self.selected(), self.calibration.currentData() or ""
         stitch, metrics = self.stitch.isChecked(), bool(self.chosen_metrics())
-        team, keeper = self.team.currentText(), self.keeper.currentText()
         if not (stitch or metrics):
             QMessageBox.information(self, "Nothing to do", "Tick what to do first.")
             return
+        self.process_games(self.selected(), stitch, metrics)
+
+    def process_games(self, some: list, stitch: bool, metrics: bool, again: bool = False) -> None:
+        """again: also stitch games that are stitched already. The old video stays until the new one is complete."""
+        even_join, rectangle = self.even_join.isChecked(), not self.odd_outline.isChecked()
+        team, keeper = self.team.currentText(), self.keeper.currentText()
         self.remember()
         storage, flip, checked = self.settings.storage, self.settings.flip, []
 
@@ -358,9 +371,11 @@ class Window(MeasureScreens, QMainWindow):
             for game in some:
                 found = ""
                 try:
-                    if stitch and not game.stitched.is_file():
-                        job.do(steps.stitch(game, calibration))
-                        shutil.copyfile(steps.CALIBRATIONS / calibration, game.folder / "calibration.json")
+                    if stitch and (again or not game.stitched.is_file()):
+                        self.calibrate(job, game)
+                        job.do(steps.shape(steps.next_calibration(game), rectangle))
+                        job.do(steps.stitch(game, even_join))
+                        steps.next_calibration(game).replace(game.folder / "calibration.json")
                         found = self.check_stitched(job, storage, game, flip)
                         checked.append(game)
                     if metrics:
@@ -397,40 +412,63 @@ class Window(MeasureScreens, QMainWindow):
             results.BAD: " The check found problems in the recording: see the Tests tab.",
         }[level]
 
-    def new_calibration(self) -> None:
-        game = self.selected()[0]
+    @staticmethod
+    def calibrate(job: Job, game) -> None:
+        """Every game gets its own calibration. One that's there already was made by hand, or stitching was stopped."""
+        if steps.next_calibration(game).is_file():
+            job.line.emit("Using the calibration that was made for this game before.")
+            return
+        step = steps.calibrate(game)  # says itself if videos are missing
+        try:
+            job.do(step)
+        except steps.NotReady as exc:
+            raise steps.NotReady(f"{exc} Right-click on the game and choose Calibrate by hand.") from None
+
+    def calibrate_by_hand(self, game) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("New calibration")
-        name, moment = QLineEdit(game.session), QDoubleSpinBox(maximum=36000, value=12, suffix=" s", decimals=0)
+        dialog.setWindowTitle(f"Calibrate by hand: {game.title}")
+        moment = QLineEdit("0:12")
+        moment.setPlaceholderText("minutes:seconds, like 38:00")
         form = QFormLayout(dialog)
         text = QLabel(
-            "Works out how the two pictures fit together. This is needed once, and again whenever the camera's "
-            "lenses were moved. Pick a moment with lots of detail in the middle, but no players there."
+            "Usually the app does this by itself when it stitches a game. If that doesn't work, or posts lean in the stitched "
+            "video, choose the moment yourself. Pick one with lots of detail in the middle, but no players there. Posts or "
+            "walls should be in the picture: they show what's upright."
         )
         text.setWordWrap(True)
         form.addRow(text)
-        form.addRow("Name", name)
-        form.addRow("Moment in the video", moment)
+        where = "the video"
+        if len(game.videos) > 1:  # the time counts from the start of this part
+            where = f"part {game.videos.index(steps.longest(game)) + 1} of {len(game.videos)}"
+        form.addRow(f"Moment in {where} (min:sec)", moment)
+        chosen = []
+
+        def check() -> None:
+            """Keeps the dialog open until the time can be used."""
+            try:
+                chosen[:] = [measuring.seconds(moment.text())]
+            except measuring.Unclear as exc:
+                QMessageBox.information(dialog, "Calibrate by hand", str(exc))
+                return
+            dialog.accept()
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
+        buttons.accepted.connect(check)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.Accepted:
             return
-        file = re.sub(r"[^\w .-]", "_", name.text()).strip(" .") + ".json"
-        if file == ".json" or (steps.CALIBRATIONS / file).exists():
-            QMessageBox.information(self, "New calibration", "Choose a name that isn't used yet.")
-            return
+        seconds, rectangle = chosen[0], not self.odd_outline.isChecked()  # not from the dialog: that's gone when the work runs
 
         def work(job: Job) -> str:
             steps.check_tools()
-            for step in steps.calibrate(game, moment.value(), file):
+            for step in steps.calibrate_by_hand(game, seconds, rectangle):
                 job.do(step)
             return "The calibration is ready. Check the preview."
 
-        self.begin(work, lambda job: self.check_calibration(game, file))
+        self.begin(work, lambda job: self.check_calibration(game))
 
-    def check_calibration(self, game, file: str) -> None:
+    def check_calibration(self, game) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Does this fit?")
         picture = QLabel()
@@ -441,14 +479,132 @@ class Window(MeasureScreens, QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("Look at the middle: lines should run straight on, and nobody should appear twice."))
+        layout.addWidget(QLabel(
+            "Look at the middle: lines should run straight on, and nobody should appear twice. Posts and walls should "
+            "stand upright. Black corners are normal: without them, parts of the field would be missing."
+        ))
         layout.addWidget(picture)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.Accepted:
-            self.fill_calibrations(file)
-            self.remember()
+            steps.trial(game).replace(steps.next_calibration(game))
+            again = "Stitch again" if game.stitched.is_file() else "Stitch"
+            self.said.setText(f"The calibration is saved. Right-click on the game and choose {again} to use it.")
         else:
-            (steps.CALIBRATIONS / file).unlink(missing_ok=True)
+            steps.trial(game).unlink(missing_ok=True)
+            self.said.setText("The calibration was thrown away.")
+
+    # -- right click on a game -----------------------------------------------
+
+    def open_menu(self, spot) -> None:
+        if self.table.itemAt(spot) is None:  # below the last game
+            return
+        menu = self.game_menu()
+        menu.exec(self.table.viewport().mapToGlobal(spot))
+        menu.deleteLater()
+
+    def game_menu(self) -> QMenu:
+        """What can be done with the selected games. What can't be done right now is grey."""
+        some, free = self.selected(), self.job is None
+        one = len(some) == 1
+        to_stitch = [game for game in some if not game.stitched.is_file() and not game.missing]
+        stitched = [game for game in some if game.stitched.is_file()]
+        menu = QMenu(self)
+
+        def add(text: str, act, possible: bool):
+            action = menu.addAction(text.replace("&", "&&"))
+            action.triggered.connect(lambda: act())
+            action.setEnabled(possible)
+            return action
+
+        menu.setDefaultAction(add("Play", self.play, one and bool(some[0].playable())))
+        menu.addSeparator()
+        if to_stitch or not stitched:
+            add("Stitch", lambda: self.process_games(to_stitch, True, False), free and bool(to_stitch))
+        if stitched:
+            again = [game for game in stitched if not game.missing]
+            add("Stitch again...", lambda: self.stitch_again(again), free and bool(again))
+        add("Calibrate by hand...", lambda: self.calibrate_by_hand(some[0]), free and one and not some[0].missing)
+        add("Check the recording", lambda: self.check_game(some[0]), free and one and len(some[0].missing) < len(some[0].videos))
+        menu.addSeparator()
+        add("Rename...", self.rename, free and one)
+        add("Open folder", self.open_folder, one)
+        add("Stitching speed", lambda: self.open_notes(some[0]), one and steps.stitching_notes(some[0]).is_file())
+        menu.addSeparator()
+        add("Delete the stitched video...", lambda: self.delete_stitched(stitched), free and bool(stitched))
+        add("Delete the game..." if one else f"Delete {len(some)} games...", lambda: self.delete_games(some), free and bool(some))
+        return menu
+
+    def stitch_again(self, some: list) -> None:
+        if not self.confirm_stitch_again([game.title for game in some]):
+            return
+        for screen in (self.player, self.ball_screen):  # Windows can't replace a video that's open
+            if screen is not None:
+                screen.close()
+        self.process_games(some, True, False, again=True)
+
+    def confirm_stitch_again(self, titles: list) -> bool:
+        box = QMessageBox(QMessageBox.Question, "Stitch again", "Calibrate and stitch again?", parent=self)
+        box.setInformativeText(
+            f"{shortened(titles)}\n\nThe new video replaces the old one once it's complete. Until then the old one stays, also "
+            "if you stop. Don't have it open when stitching ends, or it can't be replaced.\n\nField marks, measurements and "
+            "ball positions stay as they are. They were made in the old video and don't fit the new one: mark the field again."
+        )
+        yes = box.addButton("Stitch again", QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+        box.exec()
+        return box.clickedButton() is yes
+
+    def check_game(self, game) -> None:
+        self.tests.choose(game.folder)
+        self.tabs.setCurrentWidget(self.tests)  # the result is shown there
+        self.tests.check_recording()
+
+    def delete_stitched(self, some: list) -> None:
+        self.recycle(
+            "Delete the stitched video", [(game.title, game.stitched) for game in some],
+            "The recordings and the measurements stay, so you can stitch again. Then mark the "
+            "field again too: the old marks won't fit.",
+        )
+
+    def delete_games(self, some: list) -> None:
+        self.recycle(
+            "Delete from this computer", [(game.title, game.folder) for game in some],
+            "This is everything in the game's folder: the recording, the stitched video and the measurements. "
+            "Recordings on the camera stay. If you already deleted them there, these are the only copies.",
+        )
+
+    def recycle(self, heading: str, some: list, text: str) -> None:
+        """some: (title, file or folder). Asks first."""
+        try:
+            size = sum(games.size_of(path) for _, path in some)
+        except OSError as exc:
+            QMessageBox.warning(self, heading, f"This can't be read: {exc}")
+            return
+        if not self.confirm_recycle(heading, [title for title, _ in some], size, text):
+            return
+        for screen in (self.player, self.ball_screen):  # Windows can't move a video that's open
+            if screen is not None:
+                screen.close()
+        failed = [title for title, path in some if not games.recycle(path)]
+        self.said.setText(f"Moved {len(some) - len(failed)} of {len(some)} to the recycle bin.")
+        self.refresh()
+        if failed:
+            QMessageBox.warning(
+                self, heading,
+                f"These couldn't be moved to the recycle bin:\n\n{shortened(failed)}\n\nMaybe a file is open in another "
+                "program, or this drive has no recycle bin. You can still delete them yourself with Open folder.",
+            )
+
+    def confirm_recycle(self, heading: str, titles: list, size: float, text: str) -> bool:
+        box = QMessageBox(QMessageBox.Warning, heading, f"Move {gigabytes(size)} to the recycle bin?", parent=self)
+        box.setInformativeText(
+            f"{shortened(titles)}\n\n{text}\n\nThe space is free once you empty the recycle bin. Videos that are too large "
+            "for the recycle bin may be deleted for good."
+        )
+        yes = box.addButton("Delete", QMessageBox.DestructiveRole)
+        box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+        box.exec()
+        return box.clickedButton() is yes
 
     # -- copying -------------------------------------------------------------
 
@@ -465,6 +621,15 @@ class Window(MeasureScreens, QMainWindow):
         folder = some[0].folder if some else self.settings.storage
         if str(folder):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def open_options(self) -> None:
+        self.remember()  # so that it shows what's on screen
+        file = options_file()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(file))):  # no program for this kind of file
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(file.parent)))
+
+    def open_notes(self, game) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(steps.stitching_notes(game))))
 
     def play(self) -> None:
         some = self.selected()

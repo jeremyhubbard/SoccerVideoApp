@@ -43,7 +43,7 @@ def main():
         about = [int(u), int(v)] if gap.min() < 0.3 else None  # where it was in the first game there
         spots.append({**spot, "at": [round(x, 2), round(y, 2)], "about": about})
         print(f"{spot['text']}: {x:.1f}, {y:.1f} yd, in the picture at {about}")
-    screen = {"name": args.name, "layout": "cut", "size": [round(s, 1) for s in size], "drawing": drawing, "spots": spots}
+    screen = {"name": args.name, "layout": str(data["layout"]) if "layout" in data else "cut", "size": [round(s, 1) for s in size], "drawing": drawing, "spots": spots}
     json.dump(screen, open(args.out + "/screen.json", "w", encoding="utf-8"), indent=1)
 
 
